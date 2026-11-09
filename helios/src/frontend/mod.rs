@@ -526,6 +526,21 @@ impl Frontend {
             })
     }
 
+    /// Encodes literal text without recognizing added special-token strings.
+    pub(crate) fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
+        let mut tokenizer = self.tokenizer.clone();
+        tokenizer.with_added_vocabulary(tokenizers::AddedVocabulary::new());
+        tokenizer
+            .encode(text, false)
+            .map(|encoding| encoding.get_ids().to_vec())
+            .map_err(|error| {
+                Error::frontend(FrontendError::Tokenizer(Failure::boxed(
+                    error.to_string(),
+                    error,
+                )))
+            })
+    }
+
     pub fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
         self.tokenizer
             .decode(token_ids, skip_special_tokens)

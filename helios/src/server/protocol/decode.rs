@@ -1705,25 +1705,55 @@ mod native_prompt_tests {
         let expected = prepare(json!([before.clone(), image(valid_url.clone()), after.clone()]));
         assert_eq!(expected.prompt.conditioned_inputs.len(), 1);
 
-        let masked_url = format!("{prefix}***{}", &valid_url[prefix.len()..]);
-        let recovered = prepare(json!([before.clone(), image(masked_url), after.clone()]));
-        assert_eq!(recovered.rendered_prompt, expected.rendered_prompt);
-        assert_eq!(recovered.prompt.tokens, expected.prompt.tokens);
-        assert_eq!(
-            recovered.prompt.data.vision_token_indices,
-            expected.prompt.data.vision_token_indices
+        let text_only = prepare(json!([before.clone(), after.clone()]));
+        let masked_url = format!(
+            "{prefix}{}***{}",
+            "\n".repeat(372854),
+            &valid_url[prefix.len()..]
         );
-        assert_eq!(recovered.prompt.conditioned_inputs.len(), 1);
+        assert_eq!(&masked_url[prefix.len() + 372854..prefix.len() + 372857], "***");
+        let skipped = prepare(json!([before.clone(), image(masked_url.clone()), after.clone()]));
+        assert_eq!(skipped.rendered_prompt, text_only.rendered_prompt);
+        assert_eq!(skipped.prompt.tokens, text_only.prompt.tokens);
+        assert_eq!(
+            skipped.prompt.data.vision_token_indices,
+            text_only.prompt.data.vision_token_indices
+        );
+        assert!(skipped.prompt.conditioned_inputs.is_empty());
 
         let garbage = image("data:image/png;base64,A***".to_owned());
         let mixed = prepare(json!([
-            before.clone(), garbage.clone(), image(valid_url), after.clone()
+            before.clone(), garbage.clone(), image(valid_url.clone()), after.clone()
         ]));
         assert_eq!(mixed.rendered_prompt, expected.rendered_prompt);
         assert_eq!(mixed.prompt.tokens, expected.prompt.tokens);
         assert_eq!(mixed.prompt.conditioned_inputs.len(), 1);
 
-        let text_only = prepare(json!([before.clone(), after.clone()]));
+        let literal = json!({"type":"text","text":"literal <|image_pad|> remains ordinary text"});
+        for content in [
+            json!([literal.clone(), image(masked_url), after.clone()]),
+            json!([literal.clone(), image(valid_url), after.clone()]),
+        ] {
+            // Both a dropped image and a later conditioning mismatch must leave a viable text
+            // request. In particular, source-code history may mention the special token literally.
+            let recovered = prepare(content);
+            assert!(recovered.prompt.conditioned_inputs.is_empty());
+            let feature = config.contract.frontend.image_tokens.as_ref().unwrap().feature_token;
+            assert!(!recovered.prompt.tokens.contains(&feature));
+            assert!(frontend
+                .decode(&recovered.prompt.tokens, false)
+                .unwrap()
+                .contains("<|image_pad|>"));
+            let boundary = *recovered.prompt.message_boundaries.last().unwrap();
+            let history = frontend
+                .decode(&recovered.prompt.tokens[..boundary], false)
+                .unwrap();
+            assert!(history.contains("literal <|image_pad|> remains ordinary text"));
+            assert!(history.contains("after image"));
+            assert!(recovered.rendered_prompt.contains("literal <|image_pad|> remains ordinary text"));
+            assert!(recovered.rendered_prompt.contains("after image"));
+        }
+
         let skipped = prepare(json!([before, garbage, after]));
         assert!(text_only.prompt.conditioned_inputs.is_empty());
         assert_eq!(skipped.rendered_prompt, text_only.rendered_prompt);

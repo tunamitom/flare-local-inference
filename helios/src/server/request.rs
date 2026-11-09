@@ -244,21 +244,55 @@ pub(super) fn prepare_inference_cached(
     } else {
         (frontend.render_chat(&normalized, &options)?, String::new())
     };
-    let described = describe_images(&rendered.image_sources, processor, input_store)?;
-    let images = if described.dropped.is_empty() {
-        described.images
-    } else {
+    let DescribedImages { images, dropped, retained } =
+        describe_images(&rendered.image_sources, processor, input_store)?;
+    if !dropped.is_empty() {
         // Replacing a bad part with empty text preserves every content-part ordinal, including
         // checkpoint hints, while the re-render removes only its media placeholder and envelope.
-        drop_invalid_image_parts(&mut normalized, &described.dropped);
+        drop_invalid_image_parts(&mut normalized, &dropped);
         rendered = frontend.render_chat(&normalized, &options)?;
-        debug_assert_eq!(rendered.image_sources.len(), described.images.len());
-        described.images
-    };
+        debug_assert_eq!(rendered.image_sources.len(), images.len());
+    }
     // Audio and video placeholders are one token until their clips are decoded, so the media is
     // described here, before the prompt is expanded, and rides into the layout already described.
     let audio = crate::model::media::describe_audio(config, processor, &rendered.audio_sources)?;
     let video = crate::model::media::describe_video(config, processor, &rendered.video_sources)?;
+    let media = crate::model::prepare_media_inputs(
+        config, frontend, processor, &rendered, images, audio, video,
+    );
+    let mut message_boundaries = rendered.message_boundaries.clone();
+    let crate::model::PreparedInput {
+        tokens,
+        token_expansions,
+        data,
+        conditioning,
+        conditioned_inputs,
+        audio_inputs,
+    } = match media {
+        Ok(prepared) => prepared,
+        Err(error)
+            if image_conditioning_failure(&error)
+                && (!dropped.is_empty() || !retained.is_empty()) =>
+        {
+            // A mismatch found only while expanding features cannot name one bad encoded source.
+            // Continue without any remaining images, then re-encode literal feature-token text so
+            // history that mentions <|image_pad|> cannot masquerade as an unconditioned image.
+            for &index in &retained {
+                warn_invalid_image(index, &error);
+            }
+            drop_all_image_parts(&mut normalized);
+            rendered = frontend.render_chat(&normalized, &options)?;
+            debug_assert!(rendered.image_sources.is_empty());
+            reencode_literal_image_tokens(config, frontend, &mut rendered)?;
+            message_boundaries = rendered.message_boundaries.clone();
+            let audio = crate::model::media::describe_audio(config, processor, &rendered.audio_sources)?;
+            let video = crate::model::media::describe_video(config, processor, &rendered.video_sources)?;
+            crate::model::prepare_media_inputs(
+                config, frontend, processor, &rendered, vec![], audio, video,
+            )?
+        }
+        Err(error) => return Err(error),
+    };
     let output = if raw.is_some() {
         None
     } else {
@@ -288,17 +322,6 @@ pub(super) fn prepare_inference_cached(
         }
         None => None,
     };
-    let mut message_boundaries = rendered.message_boundaries.clone();
-    let crate::model::PreparedInput {
-        tokens,
-        token_expansions,
-        data,
-        conditioning,
-        conditioned_inputs,
-        audio_inputs,
-    } = crate::model::prepare_media_inputs(
-        config, frontend, processor, &rendered, images, audio, video,
-    )?;
     let mut expansions = token_expansions.iter().peekable();
     let mut additional = 0;
     for boundary in &mut message_boundaries {
@@ -557,7 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn valid_and_masked_inline_base64_produce_identical_image_bytes() {
+    fn valid_inline_base64_is_unchanged_and_non_alphabet_data_is_dropped() {
         use crate::frontend::images::{ImageLimits, ImageProcessor, ImageSettings};
         let processor = ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
         let valid = png_data_url(64, 64);
@@ -567,21 +590,21 @@ mod tests {
             .unwrap();
         let baseline = describe_images(&[valid.clone()], Some(&processor), None).unwrap();
         assert!(baseline.dropped.is_empty());
+        assert_eq!(baseline.retained, vec![0]);
         assert_eq!(baseline.len(), 1);
         assert_eq!(encoded_bytes(&baseline[0]), expected.as_slice());
 
         // Reproduce the history corruption at its real offset without requiring a large fixture:
-        // ignored newlines move the injected redaction mask to byte offset 372854 in the payload.
+        // newlines move the injected redaction mask to byte offset 372854 in the payload.
         let mut payload = "\n".repeat(372854);
         payload.push_str("***");
         payload.push_str(&valid[prefix.len()..]);
         let masked = format!("{prefix}{payload}");
         assert_eq!(&masked[prefix.len() + 372854..prefix.len() + 372857], "***");
-        let recovered = describe_images(&[masked], Some(&processor), None).unwrap();
-        assert!(recovered.dropped.is_empty());
-        assert_eq!(recovered.len(), 1);
-        assert_eq!(recovered[0].description, baseline[0].description);
-        assert_eq!(encoded_bytes(&recovered[0]), encoded_bytes(&baseline[0]));
+        let skipped = describe_images(&[masked], Some(&processor), None).unwrap();
+        assert_eq!(skipped.dropped, vec![0]);
+        assert!(skipped.images.is_empty());
+        assert!(skipped.retained.is_empty());
     }
 
     #[test]
@@ -589,14 +612,16 @@ mod tests {
         use crate::frontend::images::{ImageLimits, ImageProcessor, ImageSettings};
         let processor = ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
         let sources = vec![
-            // One byte is not a valid base64 quantum even after removing the mask.
+            // A mask is dropped before any base64 or image decoding.
             "data:image/png;base64,A***".to_owned(),
-            // This decodes leniently, but the decoded bytes are not a PNG.
-            "data:image/png;base64,***not-image***".to_owned(),
+            // One byte is not a valid base64 quantum even without a mask.
+            "data:image/png;base64,A".to_owned(),
+            // This is valid base64, but the decoded byte is not a PNG.
+            "data:image/png;base64,AA==".to_owned(),
         ];
         let described = describe_images(&sources, Some(&processor), None).unwrap();
         assert!(described.images.is_empty());
-        assert_eq!(described.dropped, vec![0, 1]);
+        assert_eq!(described.dropped, vec![0, 1, 2]);
     }
 
     #[test]
@@ -883,6 +908,8 @@ mod tests {
 struct DescribedImages {
     images: Vec<crate::frontend::images::ImageInput>,
     dropped: Vec<usize>,
+    /// Original source ordinals for the retained images, used by conditioning-failure warnings.
+    retained: Vec<usize>,
 }
 
 impl std::ops::Deref for DescribedImages {
@@ -912,6 +939,77 @@ fn drop_invalid_image_parts(messages: &mut [Value], dropped: &[usize]) {
     debug_assert!(dropped.iter().all(|index| *index < ordinal));
 }
 
+fn drop_all_image_parts(messages: &mut [Value]) {
+    for message in messages {
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            if part.get("type").and_then(Value::as_str) == Some("image_url") {
+                *part = serde_json::json!({"type":"text","text":""});
+            }
+        }
+    }
+}
+
+fn image_conditioning_failure(error: &Error) -> bool {
+    let message = error.to_string();
+    [
+        "conditioned feature tokens do not match their feature indices",
+        "conditioned feature belongs to another input",
+        "conditioned feature appears more than once in the prompt",
+        "conditioned input features are absent from its prompt span",
+        "prompt features are not owned by conditioned input spans",
+        "image expansions do not match input descriptions",
+        "image placeholder has no described image",
+        "image token spans do not match their declared boundaries",
+        "prompt media placeholders were not all expanded",
+        "image placeholders and",
+    ]
+    .into_iter()
+    .any(|needle| message.contains(needle))
+}
+
+fn reencode_literal_image_tokens(
+    config: &ModelConfig,
+    frontend: &Frontend,
+    rendered: &mut crate::frontend::RenderedPrompt,
+) -> Result<()> {
+    let Some(feature) = config
+        .contract
+        .frontend
+        .image_tokens
+        .as_ref()
+        .map(|layout| layout.feature_token)
+    else {
+        return Ok(());
+    };
+    let literal = frontend.decode(&[feature], false)?;
+    let ordinary = frontend.encode_ordinary(&literal)?;
+    if ordinary.is_empty() || ordinary.contains(&feature) {
+        return Err("image feature token cannot be represented as ordinary text".into());
+    }
+    let mut tokens = Vec::with_capacity(rendered.token_ids.len());
+    let mut expansions = Vec::new();
+    for (index, &token) in rendered.token_ids.iter().enumerate() {
+        if token == feature {
+            tokens.extend_from_slice(&ordinary);
+            expansions.push((index, ordinary.len() - 1));
+        } else {
+            tokens.push(token);
+        }
+    }
+    for boundary in &mut rendered.message_boundaries {
+        *boundary += expansions
+            .iter()
+            .filter(|(index, _)| *index < *boundary)
+            .map(|(_, additional)| additional)
+            .sum::<usize>();
+    }
+    rendered.token_ids = tokens;
+    Ok(())
+}
+
 fn warn_invalid_image(index: usize, error: impl std::fmt::Display) {
     eprintln!("warning: skipping invalid inline image {}: {error}", index + 1);
 }
@@ -929,6 +1027,7 @@ fn describe_images(
     // images do not consume image count or patch budgets and are removed before prompt expansion.
     let mut images = Vec::new();
     let mut dropped = Vec::new();
+    let mut retained = Vec::new();
     let mut valid_images = 0usize;
     let mut image_patches = 0usize;
     let mut overrun = None;
@@ -952,15 +1051,19 @@ fn describe_images(
                     "image input requires a base64 PNG, JPEG, or WebP data URL",
                 ));
             };
-        // Match non-validating base64 decoders: discard characters outside the alphabet before
-        // attempting the strict decode. Valid payloads produce exactly the original byte string.
-        let filtered = data
-            .bytes()
-            .filter(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(*byte, b'+' | b'/' | b'=')
-            })
-            .collect::<Vec<_>>();
-        let bytes = match base64::engine::general_purpose::STANDARD.decode(&filtered) {
+        // Any non-alphabet byte makes the inline data unrecoverable. Never strip a redaction mask
+        // or whitespace and decode the mutilated remainder into a different image.
+        if let Some((offset, byte)) = data.bytes().enumerate().find(|(_, byte)| {
+            !byte.is_ascii_alphanumeric() && !matches!(*byte, b'+' | b'/' | b'=')
+        }) {
+            warn_invalid_image(
+                index,
+                format!("non-base64 byte 0x{byte:02x} at payload offset {offset}"),
+            );
+            dropped.push(index);
+            continue;
+        }
+        let bytes = match base64::engine::general_purpose::STANDARD.decode(data) {
             Ok(bytes) => bytes,
             Err(error) => {
                 warn_invalid_image(index, error);
@@ -968,7 +1071,7 @@ fn describe_images(
                 continue;
             }
         };
-        if filtered.len() > processor.max_encoded_bytes().div_ceil(3).saturating_mul(4) {
+        if data.len() > processor.max_encoded_bytes().div_ceil(3).saturating_mul(4) {
             return Err(Error::admission(
                 AdmissionError::Image,
                 "encoded image exceeds the configured byte limit",
@@ -1035,6 +1138,7 @@ fn describe_images(
             });
         }
         if overrun.is_none() {
+            retained.push(index);
             images.push(ImageInput {
                 description,
                 source: processor.encoded_source(encoding, bytes.into(), decoded),
@@ -1046,5 +1150,5 @@ fn describe_images(
             .check_budget(valid_images, image_patches, overrun)
             .map_err(|error| error.admission_context(AdmissionError::Image))?;
     }
-    Ok(DescribedImages { images, dropped })
+    Ok(DescribedImages { images, dropped, retained })
 }
