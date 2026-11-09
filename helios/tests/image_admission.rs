@@ -160,7 +160,8 @@ fn jpeg_and_oriented_png_use_actual_checkpoint_request_preparation() {
         "data:image/webp;base64,AA==",
     ] {
         let body = json!({"model":config.model_id,"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":url}}]}]});
-        assert!(prepare_request(&frontend, Some(&processor), &compiler, &config, body).is_err());
+        let prepared = prepare_request(&frontend, Some(&processor), &compiler, &config, body).unwrap();
+        assert!(prepared.prompt.conditioned_inputs.is_empty());
     }
-    println!("{counts} JPEG/EXIF checkpoint admissions and encoded-size rejections passed");
+    println!("{counts} JPEG/EXIF checkpoint admissions, encoded-size rejections, and invalid-image skips passed");
 }

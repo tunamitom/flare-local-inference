@@ -210,7 +210,7 @@ pub(super) fn prepare_inference_cached(
     {
         options.insert("add_generation_prompt".into(), Value::Bool(false));
     }
-    let (rendered, echo) = if let Some(raw) = raw {
+    let (mut rendered, echo) = if let Some(raw) = raw {
         let (mut token_ids, echo) = match raw {
             RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone()),
             RawPrompt::Tokens(ids) => {
@@ -244,7 +244,17 @@ pub(super) fn prepare_inference_cached(
     } else {
         (frontend.render_chat(&normalized, &options)?, String::new())
     };
-    let images = describe_images(&rendered.image_sources, processor, input_store)?;
+    let described = describe_images(&rendered.image_sources, processor, input_store)?;
+    let images = if described.dropped.is_empty() {
+        described.images
+    } else {
+        // Replacing a bad part with empty text preserves every content-part ordinal, including
+        // checkpoint hints, while the re-render removes only its media placeholder and envelope.
+        drop_invalid_image_parts(&mut normalized, &described.dropped);
+        rendered = frontend.render_chat(&normalized, &options)?;
+        debug_assert_eq!(rendered.image_sources.len(), described.images.len());
+        described.images
+    };
     // Audio and video placeholders are one token until their clips are decoded, so the media is
     // described here, before the prompt is expanded, and rides into the layout already described.
     let audio = crate::model::media::describe_audio(config, processor, &rendered.audio_sources)?;
@@ -539,6 +549,56 @@ mod tests {
         )
     }
 
+    fn encoded_bytes(image: &crate::frontend::images::ImageInput) -> &[u8] {
+        match &image.source {
+            crate::frontend::images::ImageSource::Encoded { bytes, .. } => bytes.as_ref(),
+            _ => panic!("data URL image must retain its encoded source"),
+        }
+    }
+
+    #[test]
+    fn valid_and_masked_inline_base64_produce_identical_image_bytes() {
+        use crate::frontend::images::{ImageLimits, ImageProcessor, ImageSettings};
+        let processor = ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
+        let valid = png_data_url(64, 64);
+        let prefix = "data:image/png;base64,";
+        let expected = base64::engine::general_purpose::STANDARD
+            .decode(&valid[prefix.len()..])
+            .unwrap();
+        let baseline = describe_images(&[valid.clone()], Some(&processor), None).unwrap();
+        assert!(baseline.dropped.is_empty());
+        assert_eq!(baseline.len(), 1);
+        assert_eq!(encoded_bytes(&baseline[0]), expected.as_slice());
+
+        // Reproduce the history corruption at its real offset without requiring a large fixture:
+        // ignored newlines move the injected redaction mask to byte offset 372854 in the payload.
+        let mut payload = "\n".repeat(372854);
+        payload.push_str("***");
+        payload.push_str(&valid[prefix.len()..]);
+        let masked = format!("{prefix}{payload}");
+        assert_eq!(&masked[prefix.len() + 372854..prefix.len() + 372857], "***");
+        let recovered = describe_images(&[masked], Some(&processor), None).unwrap();
+        assert!(recovered.dropped.is_empty());
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].description, baseline[0].description);
+        assert_eq!(encoded_bytes(&recovered[0]), encoded_bytes(&baseline[0]));
+    }
+
+    #[test]
+    fn completely_undecodable_inline_images_are_skipped_instead_of_rejected() {
+        use crate::frontend::images::{ImageLimits, ImageProcessor, ImageSettings};
+        let processor = ImageProcessor::load(ImageSettings::Deepseek4 {}, ImageLimits::default()).unwrap();
+        let sources = vec![
+            // One byte is not a valid base64 quantum even after removing the mask.
+            "data:image/png;base64,A***".to_owned(),
+            // This decodes leniently, but the decoded bytes are not a PNG.
+            "data:image/png;base64,***not-image***".to_owned(),
+        ];
+        let described = describe_images(&sources, Some(&processor), None).unwrap();
+        assert!(described.images.is_empty());
+        assert_eq!(described.dropped, vec![0, 1]);
+    }
+
     #[test]
     fn image_history_can_exceed_feature_storage_but_remains_context_bounded() {
         use crate::frontend::images::{ImageLimits, ImageSettings};
@@ -683,7 +743,9 @@ mod tests {
         assert_eq!(processor.preparation_counts().decoded_images, 1);
         assert_eq!(processor.preparation_counts().prepared_images, 0);
         let invalid = source.replacen("image/png", "image/jpeg", 1);
-        assert!(describe_images(&[invalid], Some(&processor), Some(&store)).is_err());
+        let skipped = describe_images(&[invalid], Some(&processor), Some(&store)).unwrap();
+        assert!(skipped.images.is_empty());
+        assert_eq!(skipped.dropped, vec![0]);
 
         let restricted = ImageProcessor::load(
             ImageSettings::Deepseek4 {},
@@ -817,18 +879,57 @@ mod tests {
     }
 }
 
+#[derive(Debug, Default)]
+struct DescribedImages {
+    images: Vec<crate::frontend::images::ImageInput>,
+    dropped: Vec<usize>,
+}
+
+impl std::ops::Deref for DescribedImages {
+    type Target = [crate::frontend::images::ImageInput];
+
+    fn deref(&self) -> &Self::Target {
+        &self.images
+    }
+}
+
+fn drop_invalid_image_parts(messages: &mut [Value], dropped: &[usize]) {
+    let mut ordinal = 0usize;
+    for message in messages {
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            if part.get("type").and_then(Value::as_str) != Some("image_url") {
+                continue;
+            }
+            if dropped.contains(&ordinal) {
+                *part = serde_json::json!({"type":"text","text":""});
+            }
+            ordinal += 1;
+        }
+    }
+    debug_assert!(dropped.iter().all(|index| *index < ordinal));
+}
+
+fn warn_invalid_image(index: usize, error: impl std::fmt::Display) {
+    eprintln!("warning: skipping invalid inline image {}: {error}", index + 1);
+}
+
 fn describe_images(
     sources: &[String],
     processor: Option<&ImageProcessor>,
     input_store: Option<&crate::offload::input::InputStore>,
-) -> Result<Vec<crate::frontend::images::ImageInput>> {
+) -> Result<DescribedImages> {
     use crate::frontend::images::{ImageDescription, ImageEncoding, ImageInput};
     use std::sync::Arc;
 
-    // Every image is described and costed before the budget verdict, so a rejection reports
-    // the request's complete image-token total and the image that crossed the budget.
-    // Images past the overrun are costed but not retained.
+    // Every valid image is described and costed before the budget verdict, so a rejection reports
+    // the request's complete image-token total and the image that crossed the budget. Corrupt
+    // images do not consume image count or patch budgets and are removed before prompt expansion.
     let mut images = Vec::new();
+    let mut dropped = Vec::new();
+    let mut valid_images = 0usize;
     let mut image_patches = 0usize;
     let mut overrun = None;
     for (index, url) in sources.iter().enumerate() {
@@ -838,9 +939,6 @@ fn describe_images(
                 "prepared model does not support image inputs",
             )
         })?;
-        processor
-            .check_batch(index + 1, 0)
-            .map_err(|error| error.admission_context(AdmissionError::Image))?;
         let (data, encoding) =
             if let Some(data) = url.strip_prefix("data:image/png;base64,") {
                 (data, ImageEncoding::Png)
@@ -854,20 +952,28 @@ fn describe_images(
                     "image input requires a base64 PNG, JPEG, or WebP data URL",
                 ));
             };
-        if data.len() > processor.max_encoded_bytes().div_ceil(3).saturating_mul(4) {
+        // Match non-validating base64 decoders: discard characters outside the alphabet before
+        // attempting the strict decode. Valid payloads produce exactly the original byte string.
+        let filtered = data
+            .bytes()
+            .filter(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(*byte, b'+' | b'/' | b'=')
+            })
+            .collect::<Vec<_>>();
+        let bytes = match base64::engine::general_purpose::STANDARD.decode(&filtered) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                warn_invalid_image(index, error);
+                dropped.push(index);
+                continue;
+            }
+        };
+        if filtered.len() > processor.max_encoded_bytes().div_ceil(3).saturating_mul(4) {
             return Err(Error::admission(
                 AdmissionError::Image,
                 "encoded image exceeds the configured byte limit",
             ));
         }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .map_err(|error| {
-                Error::Admission(AdmissionError::Image(Failure::caused_by(
-                    format!("invalid image base64: {error}"),
-                    error,
-                )))
-            })?;
         if bytes.len() > processor.max_encoded_bytes() {
             return Err(Error::admission(
                 AdmissionError::Image,
@@ -890,8 +996,15 @@ fn describe_images(
         let (description, decoded) = match description {
             Some(description) => (description, None),
             None => {
-                let image = processor.decode_encoded(encoding, &bytes)
-                    .map_err(|error| error.admission_context(AdmissionError::Image))?;
+                let image = match processor.decode_encoded(encoding, &bytes) {
+                    Ok(image) => image,
+                    Err(error) if matches!(&error, Error::Frontend(FrontendError::ImageDecode(_))) => {
+                        warn_invalid_image(index, error);
+                        dropped.push(index);
+                        continue;
+                    }
+                    Err(error) => return Err(error.admission_context(AdmissionError::Image)),
+                };
                 let description = processor.describe_image(&image)
                     .map_err(|error| error.admission_context(AdmissionError::Image))?;
                 if let Some(store) = input_store {
@@ -903,6 +1016,10 @@ fn describe_images(
                 (description, Some(image))
             }
         };
+        valid_images += 1;
+        processor
+            .check_batch(valid_images, 0)
+            .map_err(|error| error.admission_context(AdmissionError::Image))?;
         let geometry = processor
             .geometry(description.width, description.height)
             .map_err(|error| error.admission_context(AdmissionError::Image))?;
@@ -911,7 +1028,7 @@ fn describe_images(
             .ok_or_else(|| Error::admission(AdmissionError::Image, "image patch count overflow"))?;
         if overrun.is_none() && image_patches > processor.limits().max_total_patches {
             overrun = Some(crate::frontend::images::ImageOverrun {
-                ordinal: index + 1,
+                ordinal: valid_images,
                 width: description.width,
                 height: description.height,
                 tokens: geometry.tokens,
@@ -924,10 +1041,10 @@ fn describe_images(
             });
         }
     }
-    if let Some(processor) = processor.filter(|_| !sources.is_empty()) {
+    if let Some(processor) = processor.filter(|_| valid_images != 0) {
         processor
-            .check_budget(sources.len(), image_patches, overrun)
+            .check_budget(valid_images, image_patches, overrun)
             .map_err(|error| error.admission_context(AdmissionError::Image))?;
     }
-    Ok(images)
+    Ok(DescribedImages { images, dropped })
 }

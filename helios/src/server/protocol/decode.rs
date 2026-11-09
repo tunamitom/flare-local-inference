@@ -1665,6 +1665,75 @@ mod native_prompt_tests {
     );
 
     #[test]
+    fn mimo_requests_drop_bad_inline_images_and_keep_text_and_valid_images() {
+        use base64::Engine;
+        let (frontend, compiler, config, processor) = mimo_media(MEDIA_TEMPLATE);
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 64, 64);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&vec![127; 64 * 64 * 3])
+                .unwrap();
+        }
+        let prefix = "data:image/png;base64,";
+        let valid_url = format!("{prefix}{}", base64::engine::general_purpose::STANDARD.encode(png));
+        let image = |url: String| json!({"type":"image_url","image_url":{"url":url}});
+        let prepare = |content| {
+            let decoded = decode(
+                Protocol::Chat,
+                json!({"max_tokens":4,"messages":[{"role":"user","content":content}]}),
+                false,
+            )
+            .unwrap();
+            crate::server::request::prepare_inference(
+                &frontend,
+                Some(&processor),
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap()
+        };
+        let before = json!({"type":"text","text":"before image"});
+        let after = json!({"type":"text","text":"after image"});
+        let expected = prepare(json!([before.clone(), image(valid_url.clone()), after.clone()]));
+        assert_eq!(expected.prompt.conditioned_inputs.len(), 1);
+
+        let masked_url = format!("{prefix}***{}", &valid_url[prefix.len()..]);
+        let recovered = prepare(json!([before.clone(), image(masked_url), after.clone()]));
+        assert_eq!(recovered.rendered_prompt, expected.rendered_prompt);
+        assert_eq!(recovered.prompt.tokens, expected.prompt.tokens);
+        assert_eq!(
+            recovered.prompt.data.vision_token_indices,
+            expected.prompt.data.vision_token_indices
+        );
+        assert_eq!(recovered.prompt.conditioned_inputs.len(), 1);
+
+        let garbage = image("data:image/png;base64,A***".to_owned());
+        let mixed = prepare(json!([
+            before.clone(), garbage.clone(), image(valid_url), after.clone()
+        ]));
+        assert_eq!(mixed.rendered_prompt, expected.rendered_prompt);
+        assert_eq!(mixed.prompt.tokens, expected.prompt.tokens);
+        assert_eq!(mixed.prompt.conditioned_inputs.len(), 1);
+
+        let text_only = prepare(json!([before.clone(), after.clone()]));
+        let skipped = prepare(json!([before, garbage, after]));
+        assert!(text_only.prompt.conditioned_inputs.is_empty());
+        assert_eq!(skipped.rendered_prompt, text_only.rendered_prompt);
+        assert_eq!(skipped.prompt.tokens, text_only.prompt.tokens);
+        assert!(skipped.prompt.conditioned_inputs.is_empty());
+        assert!(skipped.rendered_prompt.contains("before image"));
+        assert!(skipped.rendered_prompt.contains("after image"));
+    }
+
+    #[test]
     fn an_audio_part_expands_to_one_placeholder_per_encoded_feature() {
         use base64::Engine;
         let (frontend, compiler, config, processor) = mimo_media(MEDIA_TEMPLATE);
