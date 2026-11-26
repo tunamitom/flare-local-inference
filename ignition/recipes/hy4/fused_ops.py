@@ -1984,7 +1984,7 @@ def _prefetch_weight_l2_kernel(words, word_count, sums,
     tl.store(sums + block, tl.sum(partial, axis=0))
 
 
-def prefetch_weight_l2(tensor, sums, *, programs=96):
+def prefetch_weight_l2(tensor, sums, *, programs=128):
     """Stream a contiguous CUDA weight tensor into L2 using `programs` CTAs."""
     if not (isinstance(tensor, torch.Tensor) and tensor.is_cuda and tensor.is_contiguous()):
         return

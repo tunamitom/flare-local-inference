@@ -923,9 +923,16 @@ class Hy4LayerAttention:
         bases = known.get("bases") if known is not None else None
         want_small = (trim and known is not None and width and rows <= 64
                       and diet("index_fuse") and SWITCHES.get("index_scores") != "bf16")
-        want_prefill = (trim and known is not None and width and rows > 64
-                        and bases is None and diet("prefill_index_fuse")
-                        and SWITCHES.get("index_scores") != "bf16")
+        prefill_base = None
+        if trim and width and rows > 64 and bases is None and diet("prefill_index_fuse") \
+                and SWITCHES.get("index_scores") != "bf16":
+            if known is not None:
+                prefill_base = int(known["base"])
+            elif slot_base.numel() > 0:
+                b0 = int(slot_base[0])
+                if int(slot_base.min()) == b0 and int(slot_base.max()) == b0:
+                    prefill_base = b0
+        want_prefill = prefill_base is not None
         if q.is_cuda and q.dtype == torch.bfloat16 and diet("diet2") and _fused_norm_rope():
             from .fused_ops import rope_interleaved
 
@@ -960,7 +967,7 @@ class Hy4LayerAttention:
         elif want_prefill:
             from .fused_ops import index_scores_prefill_fused
 
-            fused = index_scores_prefill_fused(q, x, iw.weights_proj, key_table[int(known["base"]):],
+            fused = index_scores_prefill_fused(q, x, iw.weights_proj, key_table[prefill_base:],
                                                owned, width=width, scale_a=n_heads ** -0.5,
                                                scale_b=head_dim ** -0.5)
             if fused is not None:

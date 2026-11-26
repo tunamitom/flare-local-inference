@@ -904,7 +904,16 @@ class CeExchange:
         island = [peer // island_size for peer in range(self.world)]
         peers = [peer for peer in range(self.world) if peer != self.rank]
         self.cross = [peer for peer in peers if island[peer] != island[self.rank]]
-        self.local = [peer for peer in peers if island[peer] == island[self.rank]]
+        local_peers = [peer for peer in peers if island[peer] == island[self.rank]]
+        loc_sorted = sorted((self.rank, *local_peers))
+        if len(loc_sorted) >= 2 and (len(loc_sorted) & (len(loc_sorted) - 1)) == 0:
+            # Schedule in-switch peer sends in disjoint XOR full-duplex pairs
+            # ((0<->1, 2<->3), (0<->2, 1<->3), (0<->3, 1<->2)) to avoid 3-to-1
+            # switch-port incast during BF16 LSE relay and head gather.
+            pos = loc_sorted.index(self.rank)
+            self.local = [loc_sorted[pos ^ step] for step in range(1, len(loc_sorted))]
+        else:
+            self.local = local_peers
         self.partner = (relay_partner(self.rank, self.world, island_size)
                         if self.world == 2 * island_size else None)
         # consult18 P11: two stream sets — default priority, and the device's

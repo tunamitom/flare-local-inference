@@ -925,6 +925,9 @@ class MoEBlock:
         packed = self.packed_input
         from .decoder import PROBE
 
+        overlap = bool(overlap_shared) and self.device.type == "cuda"
+        self.overlap_applied = bool(overlap_shared)
+        shared_async = None
         if packed is not None:
             # One packed weight at load; per-projection GEMMs over its rows —
             # bitwise the same as the loose weights (content gates are exact).
@@ -963,9 +966,24 @@ class MoEBlock:
                     # consult18 P7: decode-family rows run shared gate + up as ONE
                     # GEMM over the adjacent packed rows (cuBLAS picks a slow
                     # kernel for each 256-row slice at one row: 8.7 vs 3.1 us).
-                    logits = x.float() @ self._router_f32_t(packed)
-                    gate_up = x @ packed.packed[g0:u1].T
-                    shared_gate, shared_up = gate_up[:, :g1 - g0], gate_up[:, g1 - g0:]
+                    # Under decode overlap_shared, launch the entire shared expert
+                    # (gate_up + SwiGLU + down_proj) on the auxiliary stream before
+                    # the FP32 router GEMM so gate_up overlaps router + routed MoE.
+                    if overlap:
+                        side, joined = _shared_overlap_handles(self.device)
+                        main = torch.cuda.current_stream()
+                        side.wait_stream(main)
+                        with torch.cuda.stream(side):
+                            gate_up = x @ packed.packed[g0:u1].T
+                            shared_async = self._shared_forward(
+                                x, gate_up[:, :g1 - g0], gate_up[:, g1 - g0:])
+                        joined.record(side)
+                        shared_gate = shared_up = None
+                        logits = x.float() @ self._router_f32_t(packed)
+                    else:
+                        logits = x.float() @ self._router_f32_t(packed)
+                        gate_up = x @ packed.packed[g0:u1].T
+                        shared_gate, shared_up = gate_up[:, :g1 - g0], gate_up[:, g1 - g0:]
                 else:
                     logits = None
                     if x.is_cuda and x.dtype == torch.bfloat16 and x.ndim == 2:
@@ -996,9 +1014,14 @@ class MoEBlock:
         if PROBE.records is not None or not self._trim():
             PROBE.add("moe.topk_ids_sorted", -2, topk_indices.sort(dim=-1).values)
         PROBE.add("moe.topk_weights", -2, topk_weights)
-        overlap = bool(overlap_shared) and self.device.type == "cuda"
-        self.overlap_applied = bool(overlap_shared)
         if overlap:
+            if shared_async is not None:
+                _, joined = _shared_overlap_handles(self.device)
+                main = torch.cuda.current_stream()
+                with TIMER.phase("moe.routed"):
+                    routed = self._routed_forward(x, topk_indices, topk_weights)
+                    main.wait_event(joined)
+                    return routed + shared_async
             # Share one auxiliary stream and one reusable join event per device
             # across all MoE layers instead of allocating 77 streams and dynamic
             # Event objects on every decode call.
