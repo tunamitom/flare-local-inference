@@ -366,11 +366,12 @@ class Hy4LayerAttention:
               else None)
         if w8 is None and isinstance(packed.packed, Int8Weight):
             w8 = packed.packed
+        _bp_mode = SWITCHES_get("bf16_pack_fuse")
         use_bf16_pack = (
             w8 is None and x.is_cuda and x.dtype == torch.bfloat16
             and isinstance(packed.packed, torch.Tensor)
             and packed.packed.dtype == torch.bfloat16
-            and diet("bf16_pack_fuse")
+            and (_bp_mode == "on" or (_bp_mode == "decode" and in_decode_scope(x, max_rows=32)))
         )
         if w8 is not None or use_bf16_pack:
             # One GEMM over every packed row (INT8 when w8 is active, exact

@@ -474,7 +474,7 @@ def _index_scores_prefill_kernel(q_ptr, wt_ptr, key_ptr, owned_ptr, out_ptr, wid
 
 
 def index_scores_fused(q, x, weights_proj, key_rows, owned, *, width, scale_a, scale_b,
-                       block_w=64, bases=None):
+                       block_w=None, bases=None):
     """The masked indexer logits [rows, width] FP32 from the BF16 or FP32
     rotated query [rows, H, D], the layer input x [rows, K] (BF16), the FP32
     weights_proj [H, K], the row's key segment key_rows [>= width, D] (BF16,
@@ -482,6 +482,8 @@ def index_scores_fused(q, x, weights_proj, key_rows, owned, *, width, scale_a, s
     shape. `bases` [rows] (int64): each query row's first key slot inside
     `key_rows` (query rows of different request rows); None: every row reads
     from slot 0."""
+    if block_w is None:
+        block_w = 128 if int(width) >= 512 else 64
     if q.dim() != 3 or q.dtype not in (torch.float32, torch.bfloat16) or not q.is_contiguous():
         return None
     rows, H, D = (int(v) for v in q.shape)
@@ -505,7 +507,7 @@ def index_scores_fused(q, x, weights_proj, key_rows, owned, *, width, scale_a, s
 
 
 def index_scores_prefill_fused(q, x, weights_proj, key_rows, owned, *, width, scale_a, scale_b,
-                               block_w=64, steps=4):
+                               block_w=128, steps=16):
     """Fused prefill indexer logits [rows, width] FP32 for rows > 64 (single
     request row key segment). Exact BF16xBF16->FP32 products (cuBLAS FP32
     weights_proj GEMM + register-fused ReLU/head-sum/causal-mask)."""
@@ -1973,14 +1975,16 @@ def _prefetch_weight_l2_kernel(words, word_count, sums,
     grid = tl.num_programs(0).to(tl.int64)
     lanes = tl.arange(0, BLOCK)
     partial = tl.zeros((BLOCK,), dtype=tl.int64)
-    for base in range(block * BLOCK * UNROLL, word_count, grid * BLOCK * UNROLL):
+    step_stride = grid * BLOCK * UNROLL
+    for base in range(block * BLOCK * UNROLL, word_count, step_stride):
         for step in tl.static_range(UNROLL):
             indices = base + step * BLOCK + lanes
-            partial += tl.load(words + indices, mask=indices < word_count, other=0)
+            partial ^= tl.load(words + indices, mask=indices < word_count, other=0,
+                               eviction_policy="evict_last")
     tl.store(sums + block, tl.sum(partial, axis=0))
 
 
-def prefetch_weight_l2(tensor, sums, *, programs=16):
+def prefetch_weight_l2(tensor, sums, *, programs=96):
     """Stream a contiguous CUDA weight tensor into L2 using `programs` CTAs."""
     if not (isinstance(tensor, torch.Tensor) and tensor.is_cuda and tensor.is_contiguous()):
         return
@@ -1989,7 +1993,7 @@ def prefetch_weight_l2(tensor, sums, *, programs=16):
         return
     words = tensor.reshape(-1).view(torch.uint8)[:n_words * 8].view(torch.int64)
     _prefetch_weight_l2_kernel[(int(programs),)](
-        words, n_words, sums, BLOCK=2048, UNROLL=8, num_warps=16)
+        words, n_words, sums, BLOCK=1024, UNROLL=4, num_warps=8)
 
 
 # --------------------------------------------------------------------------

@@ -52,6 +52,7 @@ def _diet2():
 
 
 _L2_PREFETCH_HANDLES = {}
+_L2_PREFETCH_DIRTY = {}
 
 
 def _l2_prefetch_handles(device):
@@ -62,34 +63,42 @@ def _l2_prefetch_handles(device):
             torch.cuda.Stream(device=device),
             torch.cuda.Event(),
             torch.cuda.Event(),
-            torch.empty((64,), dtype=torch.int64, device=device),
+            torch.empty((256,), dtype=torch.int64, device=device),
         )
     return handles
 
 
-def _l2_prefetch_fork(tensor, rows, *, programs=16):
+def _l2_prefetch_fork(tensor, rows, *, programs=96):
     if not (isinstance(tensor, torch.Tensor) and tensor.is_cuda and 1 <= int(rows) <= 32):
         return None
+    from .lanes import overlapped
     from .runtime import SWITCHES
     from .w8 import _DECODE_SCOPE
 
-    if not (_DECODE_SCOPE.get() and SWITCHES.get("l2_prefetch") == "on"):
+    if overlapped() or not (_DECODE_SCOPE.get() and SWITCHES.get("l2_prefetch") == "on"):
         return None
     from .fused_ops import prefetch_weight_l2
 
-    stream, start_ev, done_ev, sums = _l2_prefetch_handles(tensor.device)
-    main = torch.cuda.current_stream(tensor.device)
+    dev = tensor.device
+    stream, start_ev, _done_ev, sums = _l2_prefetch_handles(dev)
+    main = torch.cuda.current_stream(dev)
     start_ev.record(main)
     stream.wait_event(start_ev)
     with torch.cuda.stream(stream):
         prefetch_weight_l2(tensor, sums, programs=programs)
+    _L2_PREFETCH_DIRTY[(dev.type, dev.index)] = True
+    return dev
+
+
+def _l2_prefetch_join(device):
+    if device is None or device.type != "cuda":
+        return
+    key = (device.type, device.index)
+    if not _L2_PREFETCH_DIRTY.pop(key, False):
+        return
+    stream, _start_ev, done_ev, _sums = _l2_prefetch_handles(device)
     done_ev.record(stream)
-    return done_ev
-
-
-def _l2_prefetch_join(done_ev):
-    if done_ev is not None:
-        torch.cuda.current_stream().wait_event(done_ev)
+    torch.cuda.current_stream(device).wait_event(done_ev)
 
 
 @dataclass
@@ -980,6 +989,7 @@ class Hy4Decoder:
             attn_out = self._attention(layer, x, positions, token_rows, visible,
                                        call_shape=call_shape, visible_max=visible_max)
         finally:
+            _l2_prefetch_join(self.device)
             if static_slots is not None:
                 cache._forward_memo.pop(id(token_rows), None)
         h = h + self.collectives.all_reduce(attn_out)
@@ -1066,12 +1076,9 @@ class Hy4Decoder:
                                    call_shape=call_shape)
             return attn.gate_and_project(attended.output, x)
         if use_short:
-            o_pf = _l2_prefetch_fork(attn.weights.o_proj, x.shape[0], programs=16)
-            try:
-                attended = attn.attend(q_local, self.cache.short_latents(kv_layer), selected, counts,
-                                       fold_sink=True, expand=False, call_shape=call_shape)
-            finally:
-                _l2_prefetch_join(o_pf)
+            _l2_prefetch_fork(attn.weights.o_proj, x.shape[0], programs=96)
+            attended = attn.attend(q_local, self.cache.short_latents(kv_layer), selected, counts,
+                                   fold_sink=True, expand=False, call_shape=call_shape)
             fused = attn.expand_gate_project(attended.output, x)
             if fused is not None:
                 return fused
@@ -1079,12 +1086,9 @@ class Hy4Decoder:
         q_all = self.collectives.all_gather_heads(q_local)
         partial = attn.attend(q_all, self.cache.latents(kv_layer), selected, counts,
                               fold_sink=False, expand=False, call_shape=call_shape)
-        o_pf = _l2_prefetch_fork(attn.weights.o_proj, x.shape[0], programs=16)
-        try:
-            out, lse = self.collectives.lse_reduce(
-                partial.output, partial.lse, partials_sink_folded=partial.provenance.sink_folded)
-        finally:
-            _l2_prefetch_join(o_pf)
+        _l2_prefetch_fork(attn.weights.o_proj, x.shape[0], programs=96)
+        out, lse = self.collectives.lse_reduce(
+            partial.output, partial.lse, partials_sink_folded=partial.provenance.sink_folded)
         from .runtime import SWITCHES as _DFSW
 
         if _DFSW.get("sink_expand_fuse") == "on":
@@ -1166,13 +1170,10 @@ class Hy4Decoder:
                 kept_identity=(int(kept.numel()) == total_q and _diet2()))
         else:
             self.cache.begin_forward(token_rows, write_pos)
-        next_pf = None
         try:
             n_dfly = len(dfly.layers)
             for idx, layer in enumerate(dfly.layers):
                 x = rms_norm(h, layer.input_norm, eps)
-                _l2_prefetch_join(next_pf)
-                next_pf = None
                 attn_out = self._dfly_attention(
                     layer, x, positions, token_rows, rows_t, anchors_t,
                     query_width=W, call_shape=call_shape,
@@ -1184,10 +1185,10 @@ class Hy4Decoder:
                 if idx + 1 < n_dfly:
                     packed_next = dfly.layers[idx + 1].attention.weights.packed_input
                     if packed_next is not None:
-                        next_pf = _l2_prefetch_fork(packed_next.packed, total_q, programs=24)
+                        _l2_prefetch_fork(packed_next.packed, total_q, programs=96)
                 h = h + self.collectives.all_reduce(mlp_out)
         finally:
-            _l2_prefetch_join(next_pf)
+            _l2_prefetch_join(self.device)
             self.cache._forward_memo.pop(id(token_rows), None)
             self.cache._kept_identity.pop(id(token_rows), None)
         z = rms_norm(h[:bs * W], dfly.final_norm, eps).view(bs, W, -1)
@@ -1465,7 +1466,6 @@ class Hy4Decoder:
         mlp_out = None
         layers = self.weights.layers
         n_layers = len(layers)
-        next_pf = None
         try:
             for index, layer in enumerate(layers):
                 if index == 0:
@@ -1478,8 +1478,6 @@ class Hy4Decoder:
                             mlp_out, streams.streams, post, layer.attn_ihc,
                             norm_weight=layer.input_norm)
                 WATCH.check("ihc", index, y=y, streams=streams.streams)
-                _l2_prefetch_join(next_pf)
-                next_pf = None
                 attn_out = self._attention(layer, y, positions, token_rows, visible,
                                            call_shape=call_shape, visible_max=visible_max)
                 WATCH.check("attn.fold_expand_gate", index, attn_out=attn_out)
@@ -1501,13 +1499,13 @@ class Hy4Decoder:
                 if index + 1 < n_layers:
                     packed_next = layers[index + 1].attention.weights.packed_input
                     if packed_next is not None:
-                        next_pf = _l2_prefetch_fork(packed_next.packed, y.shape[0], programs=24)
+                        _l2_prefetch_fork(packed_next.packed, y.shape[0], programs=96)
                 with TIMER.phase("comm.all_reduce.mlp"):
                     mlp_out = self.collectives.all_reduce(mlp_out)
                 WATCH.check("comm.all_reduce.mlp", index, mlp_out=mlp_out)
                 previous_ffn = layer.ffn_ihc
         finally:
-            _l2_prefetch_join(next_pf)
+            _l2_prefetch_join(self.device)
         with TIMER.phase("ihc"):
             streams.streams = previous_ffn.post(mlp_out, streams.streams, post)
             hidden = self.weights.hc_head.merge(streams.streams)
@@ -2227,13 +2225,10 @@ class Hy4Decoder:
                         lanes_memo[cur_lane] = (visible, token_rows, sel, cnt)
             self._dfly_record_selection(layer.index, token_rows, sel, cnt,
                                         base=token_rows.reshape(-1).long() * S, is_global=True)
-            o_pf = _l2_prefetch_fork(attn.weights.o_proj, y.shape[0], programs=16)
-            try:
-                with TIMER.phase("attn.sparse_mla"):
-                    attended = attn.attend(q_local, self.cache.short_latents(layer.index), sel,
-                                           cnt, fold_sink=True, expand=False, call_shape=call_shape)
-            finally:
-                _l2_prefetch_join(o_pf)
+            _l2_prefetch_fork(attn.weights.o_proj, y.shape[0], programs=96)
+            with TIMER.phase("attn.sparse_mla"):
+                attended = attn.attend(q_local, self.cache.short_latents(layer.index), sel,
+                                       cnt, fold_sink=True, expand=False, call_shape=call_shape)
             with TIMER.phase("attn.fold_expand_gate"):
                 fused = attn.expand_gate_project(attended.output, y)
                 if fused is not None:
@@ -2253,13 +2248,10 @@ class Hy4Decoder:
                                                self.cache.short_key_table(owner), base)
             self._dfly_record_selection(layer.index, token_rows, selected, counts,
                                         base=base, is_global=True)
-            o_pf = _l2_prefetch_fork(attn.weights.o_proj, y.shape[0], programs=16)
-            try:
-                with TIMER.phase("attn.sparse_mla"):
-                    attended = attn.attend(q_local, self.cache.short_latents(layer.index), selected,
-                                           counts, fold_sink=True, expand=False, call_shape=call_shape)
-            finally:
-                _l2_prefetch_join(o_pf)
+            _l2_prefetch_fork(attn.weights.o_proj, y.shape[0], programs=96)
+            with TIMER.phase("attn.sparse_mla"):
+                attended = attn.attend(q_local, self.cache.short_latents(layer.index), selected,
+                                       counts, fold_sink=True, expand=False, call_shape=call_shape)
             with TIMER.phase("attn.fold_expand_gate"):
                 fused = attn.expand_gate_project(attended.output, y)
                 if fused is not None:
@@ -2387,13 +2379,10 @@ class Hy4Decoder:
             # carries v_head_dim values per head instead of the latent width.
             with TIMER.phase("attn.expand_wire"):
                 values = attn.expand_partials(values)
-        o_pf = _l2_prefetch_fork(attn.weights.o_proj, y.shape[0], programs=16)
-        try:
-            with TIMER.phase("comm.lse_reduce"):
-                out, lse = self.collectives.lse_reduce(
-                    values, partial.lse, partials_sink_folded=partial.provenance.sink_folded)
-        finally:
-            _l2_prefetch_join(o_pf)
+        _l2_prefetch_fork(attn.weights.o_proj, y.shape[0], programs=96)
+        with TIMER.phase("comm.lse_reduce"):
+            out, lse = self.collectives.lse_reduce(
+                values, partial.lse, partials_sink_folded=partial.provenance.sink_folded)
         PROBE.add("partial", layer.index, partial.output, partial.lse)
         PROBE.add("lse", layer.index, out, lse)
         yield ("comm", "lse")
