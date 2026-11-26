@@ -103,8 +103,7 @@ def create_all_reduce_runtime(group, device, *, max_tokens, hidden_size, ipc=Non
     if nbytes % 16:
         raise ValueError("all-reduce capacity must occupy complete 16-byte packs")
     return AllReduce.from_exchange_group(exchange_group=group, device=device, single_channel=True,
-                                         max_size=nbytes, eager_buffer_bytes=nbytes, ipc=ipc,
-                                         joint=collective_tuning == "runtime")
+                                         max_size=nbytes, eager_buffer_bytes=nbytes, ipc=ipc)
 
 
 def create_all_gather_runtime(group, device, *, max_rows, columns, ipc=None):
