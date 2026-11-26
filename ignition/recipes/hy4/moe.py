@@ -703,12 +703,16 @@ def wire_routed_layers(fused_layers, *, device, capacity, session):
                             if x.strip() and int(x) > 0)
         decode_tokens = (decode_caps if len(decode_caps) > 1
                          else (decode_caps[0] if decode_caps else 0))
-        if decode_caps and small_scratch is None:
+        if decode_caps:
             # Decode-capacity MoE ops compiled with the b12x small-M split-K
             # schedule over one shared workspace; runtime switch moe_decode_op
             # selects them. When HY4_MOE_DECODE_ENV is unset, use one CTA/SM
             # for capacities <= 4 (avoids small-batch barrier overhead) and two
             # 3-stage CTAs/SM for capacities >= 6 (L2-cold win for M >= 6).
+            # Enabled alongside calibrated A4 prefill (`small_scratch`) too so
+            # decode rows (<= max(decode_caps)) keep the small-M split-K A16
+            # ops while intermediate rows (..a4_min_rows) use `small_op` A16
+            # and prefill rows (> a4_min_rows) use the A4 op.
             spec = (_os.environ.get("HY4_MOE_DECODE_ENV")
                     or "B12X_W4A16_SMALL_M_SPLITK=1,B12X_W4A16_SMALL_M_OCCUPANCY=auto")
             env = dict(item.split("=", 1) for item in spec.split(",") if item)

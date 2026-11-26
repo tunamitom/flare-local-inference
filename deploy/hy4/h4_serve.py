@@ -415,6 +415,148 @@ def warm_up(ctx):
             out=torch.empty_like(iq, dtype=torch.float32),
         )
         del p3, kv_raw, latent_w, iq
+    # Pre-compile high-context prefill indexer, top-k, and INT8 CE merge
+    # Triton/b12x kernels so the first prompt crossing 8k/32k/64k hits zero
+    # lazy JIT compilation stalls during overlapped prefill.
+    if dev.type == "cuda" and widths:
+        from ignition.recipes.hy4 import runtime as _rt
+        from ignition.recipes.hy4.fused_ops import (
+            candidate_pick,
+            dequant_slots_int8,
+            dequant_slots_int8_blk32,
+            index_scores_prefill_fused,
+            lse_final_merge_int8,
+            lse_final_merge_int8_blk32,
+            lse_switch_merge_mine_int8,
+            lse_switch_merge_mine_int8_blk32,
+            lse_switch_merge_partner_int8,
+            lse_switch_merge_partner_int8_blk32,
+            quant_owner_blocks_int8,
+            quant_owner_blocks_int8_blk32,
+            quant_rows_int8,
+            sort_topk_2048,
+        )
+
+        c_txt = decoder.config.text
+        max_w = int(max(widths))
+        idx_h = int(c_txt["index_n_heads"])
+        idx_d = int(c_txt["index_head_dim"])
+        idx_topk = int(c_txt["index_topk"])
+        hidden = int(c_txt["hidden_size"])
+        kv_lora = int(c_txt["kv_lora_rank"])
+        q_w = torch.zeros((max_w, idx_h, idx_d), dtype=torch.bfloat16, device=dev)
+        x_w = torch.zeros((max_w, hidden), dtype=torch.bfloat16, device=dev)
+        wp_w = torch.zeros((idx_h, hidden), dtype=torch.float32, device=dev)
+        kr_w = torch.zeros((4097, idx_d), dtype=torch.bfloat16, device=dev)
+        own_w = torch.full((max_w,), 4096, dtype=torch.int64, device=dev)
+        for test_w in (1024, 1025, 4096, 4097):
+            sc = index_scores_prefill_fused(
+                q_w, x_w, wp_w, kr_w[:test_w], own_w.clamp_max(test_w),
+                width=test_w, scale_a=1.0, scale_b=1.0,
+            )
+            if test_w == 4096 and idx_topk == 2048 and _rt.SWITCHES.get("fast_topk") == "on":
+                from b12x.attention.dsa_indexer.tiled_topk import run_row_topk
+
+                lens_w = own_w.to(torch.int32).contiguous()
+                tv, ti = run_row_topk(row_logits=sc.contiguous(), lengths=lens_w, topk=idx_topk)
+                _ = sort_topk_2048(tv, ti, world=ctx.world, rank=ctx.rank, map_global=True)
+                _ = candidate_pick(tv, ti, world=ctx.world, rank=ctx.rank)
+                del lens_w, tv, ti
+            del sc
+        del q_w, x_w, wp_w, kr_w, own_w
+        ce = getattr(getattr(decoder.collectives, "transport", None), "_ce", None)
+        wire_mode = _rt.SWITCHES.get("wire")
+        if ce is not None and ce.partner is not None and wire_mode in ("int8", "int8_blk32"):
+            w_rows, hpr, world = 16, int(ce.hpr), int(ce.world)
+            lse_w = int(ce.lse_width)
+            qk_w = int(ce.gather_width)
+            n_ce = hpr * w_rows
+            soff_ce = ce._align(n_ce * lse_w)
+            lse_part_ce = int(ce.lse_part)
+            slot_ce = int(ce.lse_slot)
+            sw_ranks = tuple(sorted((int(ce.rank), *ce.local)))
+            p_ce = torch.zeros((w_rows, hpr * world, lse_w), dtype=torch.bfloat16, device=dev)
+            lse_ce = torch.zeros((hpr * world, w_rows), dtype=torch.float32, device=dev)
+            q_all_ce = torch.empty((hpr * world * w_rows, lse_w), dtype=torch.int8, device=dev)
+            half0_ce = torch.zeros((world * slot_ce,), dtype=torch.int8, device=dev)
+            half1_ce = torch.zeros((world * slot_ce,), dtype=torch.int8, device=dev)
+            q_p = torch.empty((n_ce, lse_w), dtype=torch.int8, device=dev)
+            ol_p = torch.empty((hpr, w_rows), dtype=torch.float32, device=dev)
+            m_ce = torch.empty((hpr, w_rows, lse_w), dtype=torch.float32, device=dev)
+            ml_ce = torch.empty((hpr, w_rows), dtype=torch.float32, device=dev)
+            out_ce = torch.empty((w_rows, hpr, lse_w), dtype=torch.bfloat16, device=dev)
+            olr_ce = torch.empty((w_rows, hpr), dtype=torch.float32, device=dev)
+            g_src = torch.zeros((n_ce, qk_w), dtype=torch.bfloat16, device=dev)
+            g_soff = ce._align(n_ce * qk_w)
+            g_out = torch.empty((world * hpr, w_rows, qk_w), dtype=torch.bfloat16, device=dev)
+            if wire_mode == "int8_blk32":
+                nb_l = lse_w // 32
+                nb_g = qk_w // 32
+                s_all_ce = torch.empty((hpr * world * w_rows, nb_l), dtype=torch.float32, device=dev)
+                quant_owner_blocks_int8_blk32(
+                    p_ce, ce._lse_owners, q_all_ce, s_all_ce,
+                    rows=w_rows, hpr=hpr, width=lse_w, owner_bounds=ce._lse_owners_bounds,
+                )
+                s_p = torch.empty((n_ce, nb_l), dtype=torch.float32, device=dev)
+                lse_switch_merge_partner_int8_blk32(
+                    p_ce, lse_ce, half1_ce, rows=w_rows, hpr=hpr, width=lse_w,
+                    soff=soff_ce, lse_part=lse_part_ce, slot_stride=slot_ce,
+                    switch_ranks=sw_ranks, me=int(ce.rank), partner=int(ce.partner),
+                    q=q_p, s=s_p, out_lse=ol_p,
+                )
+                lse_switch_merge_mine_int8_blk32(
+                    p_ce, lse_ce, half0_ce, rows=w_rows, hpr=hpr, width=lse_w,
+                    soff=soff_ce, lse_part=lse_part_ce, slot_stride=slot_ce,
+                    switch_ranks=sw_ranks, me=int(ce.rank), mine=m_ce, mine_lse=ml_ce,
+                )
+                lse_final_merge_int8_blk32(
+                    m_ce, ml_ce, half0_ce, rows=w_rows, hpr=hpr, width=lse_w,
+                    soff=soff_ce, lse_part=lse_part_ce, slot_stride=slot_ce,
+                    partner=int(ce.partner), out=out_ce, out_lse=olr_ce,
+                )
+                g_q = torch.empty((n_ce * nb_g, 32), dtype=torch.int8, device=dev)
+                g_s = torch.empty((n_ce * nb_g,), dtype=torch.float32, device=dev)
+                quant_rows_int8(g_src.view(n_ce * nb_g, 32), g_q, g_s)
+                g_slot = ce._align(g_soff + n_ce * nb_g * 4)
+                g_slots = torch.zeros((world, g_slot), dtype=torch.uint8, device=dev)
+                dequant_slots_int8_blk32(
+                    g_slots, ce._all_sources, g_soff, n_ce, qk_w, g_out, ce._all_sources,
+                    hpr=hpr, rows=w_rows,
+                )
+            else:
+                s_all_ce = torch.empty((hpr * world * w_rows,), dtype=torch.float32, device=dev)
+                quant_owner_blocks_int8(
+                    p_ce, ce._lse_owners, q_all_ce, s_all_ce,
+                    rows=w_rows, hpr=hpr, width=lse_w, owner_bounds=ce._lse_owners_bounds,
+                )
+                s_p = torch.empty((n_ce,), dtype=torch.float32, device=dev)
+                lse_switch_merge_partner_int8(
+                    p_ce, lse_ce, half1_ce, rows=w_rows, hpr=hpr, width=lse_w,
+                    soff=soff_ce, lse_part=lse_part_ce, slot_stride=slot_ce,
+                    switch_ranks=sw_ranks, me=int(ce.rank), partner=int(ce.partner),
+                    q=q_p, s=s_p, out_lse=ol_p,
+                )
+                lse_switch_merge_mine_int8(
+                    p_ce, lse_ce, half0_ce, rows=w_rows, hpr=hpr, width=lse_w,
+                    soff=soff_ce, lse_part=lse_part_ce, slot_stride=slot_ce,
+                    switch_ranks=sw_ranks, me=int(ce.rank), mine=m_ce, mine_lse=ml_ce,
+                )
+                lse_final_merge_int8(
+                    m_ce, ml_ce, half0_ce, rows=w_rows, hpr=hpr, width=lse_w,
+                    soff=soff_ce, lse_part=lse_part_ce, slot_stride=slot_ce,
+                    partner=int(ce.partner), out=out_ce, out_lse=olr_ce,
+                )
+                g_q = torch.empty((n_ce, qk_w), dtype=torch.int8, device=dev)
+                g_s = torch.empty((n_ce,), dtype=torch.float32, device=dev)
+                quant_rows_int8(g_src, g_q, g_s)
+                g_slot = ce._align(g_soff + n_ce * 4)
+                g_slots = torch.zeros((world, g_slot), dtype=torch.uint8, device=dev)
+                dequant_slots_int8(
+                    g_slots, ce._all_sources, g_soff, n_ce, qk_w, g_out, ce._all_sources,
+                    head_major=True, hpr=hpr, rows=w_rows,
+                )
+            del (p_ce, lse_ce, q_all_ce, s_all_ce, half0_ce, half1_ce, q_p, s_p, ol_p,
+                 m_ce, ml_ce, out_ce, olr_ce, g_src, g_q, g_s, g_slots, g_out)
     decoder.trace.clear()
     torch.cuda.synchronize(dev)
     return sum(widths) + 2

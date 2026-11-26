@@ -1167,7 +1167,9 @@ class CeExchange:
         `torch.stack` pair staging and the final permute copies, and the 25%
         of quant rows whose blocks are never sent (own + partner heads), and
         leaves 3 SM launches where the chain runs ~15."""
-        from .fused_ops import (lse_final_merge_int8, lse_switch_merge_int8,
+        from .fused_ops import (lse_final_merge_int8,
+                                lse_switch_merge_mine_int8,
+                                lse_switch_merge_partner_int8,
                                 quant_owner_blocks_int8)
 
         rows, heads, width = (int(v) for v in partials.shape)
@@ -1211,20 +1213,17 @@ class CeExchange:
         half0 = self._memory[first0:first0 + self.world * self.lse_slot].view(torch.int8)
         half1 = self._memory[first1:first1 + self.world * self.lse_slot].view(torch.int8)
         self._await_all("lse", self.local)
-        mine = torch.empty((hpr, rows, width), dtype=torch.float32, device=self.device)
-        mine_lse = torch.empty((hpr, rows), dtype=torch.float32, device=self.device)
+        switch_ranks = tuple(sorted((me, *self.local)))
         q = torch.empty((n, width), dtype=torch.int8, device=self.device)
         s = torch.empty((n,), dtype=torch.float32, device=self.device)
         out_lse = torch.empty((hpr, rows), dtype=torch.float32, device=self.device)
-        # N = len(switch_ranks) = the switch group's rank count, derived here
-        # from the process-group layout (world=2 / 1-rank groups -> N=1;
-        # world=8 / 4-rank groups -> N=4) — the kernel unrolls N statically
-        lse_switch_merge_int8(p, lse_major, half0, half1,
-                              rows=rows, hpr=hpr, width=width, soff=soff,
-                              lse_part=self.lse_part, slot_stride=self.lse_slot,
-                              switch_ranks=tuple(sorted((me, *self.local))),
-                              me=me, partner=partner, mine=mine, mine_lse=mine_lse,
-                              q=q, s=s, out_lse=out_lse)
+        # Split partner-first merge: compute and requantize partner's heads
+        # first so the cross-island PCIe copy overlaps this rank's own merge.
+        lse_switch_merge_partner_int8(p, lse_major, half1,
+                                      rows=rows, hpr=hpr, width=width, soff=soff,
+                                      lse_part=self.lse_part, slot_stride=self.lse_slot,
+                                      switch_ranks=switch_ranks, me=me, partner=partner,
+                                      q=q, s=s, out_lse=out_lse)
         # Phase 2, across the link: the merged block for the partner's heads, INT8.
         main = torch.cuda.current_stream()
         merged = self._event("lse-merged")
@@ -1235,6 +1234,13 @@ class CeExchange:
                          ((base, q.data_ptr(), n * width), (base + soff, s.data_ptr(), n * 4),
                           (base + self.lse_part, out_lse.data_ptr(), lse_bytes)),
                          (me,), "lse", ("lse2", partner))
+        mine = torch.empty((hpr, rows, width), dtype=torch.float32, device=self.device)
+        mine_lse = torch.empty((hpr, rows), dtype=torch.float32, device=self.device)
+        lse_switch_merge_mine_int8(p, lse_major, half0,
+                                   rows=rows, hpr=hpr, width=width, soff=soff,
+                                   lse_part=self.lse_part, slot_stride=self.lse_slot,
+                                   switch_ranks=switch_ranks, me=me,
+                                   mine=mine, mine_lse=mine_lse)
         self._await("lse", partner)
         out = torch.empty((rows, hpr, width), dtype=partials.dtype, device=self.device)
         out_lse_rows = torch.empty((rows, hpr), dtype=torch.float32, device=self.device)
@@ -1313,9 +1319,95 @@ class CeExchange:
         self._drain()
         return out, out_lse_rows
 
+    def _lse_relay_int8_blk32_fused(self, partials, lses):
+        """Block-32 INT8 LSE relay (`HY4_WIRE=int8_blk32`) with partner-first
+        split switch merge: one FP32 scale per 32 values (1.78x PCIe wire
+        compression vs BF16, 7x lower outlier distortion than scalar INT8)."""
+        from .fused_ops import (lse_final_merge_int8_blk32,
+                                lse_switch_merge_mine_int8_blk32,
+                                lse_switch_merge_partner_int8_blk32,
+                                quant_owner_blocks_int8_blk32)
+
+        rows, heads, width = (int(v) for v in partials.shape)
+        if width % 32 != 0:
+            raise ValueError(f"int8_blk32 LSE relay requires width % 32 == 0, got {width}")
+        nb = width // 32
+        hpr, me = self.hpr, self.rank
+        n = hpr * rows
+        soff = self._align(n * width)
+        sbytes = n * nb * 4
+        if soff + sbytes > self.lse_part:
+            raise ValueError(f"int8_blk32 LSE slot overflow: {soff + sbytes} > {self.lse_part}")
+        lse_bytes = n * 4
+        p = partials if partials.stride(2) == 1 else partials.contiguous()
+        lse_major = lses.float().t().contiguous()
+        q_all = torch.empty((heads * rows, width), dtype=torch.int8, device=self.device)
+        s_all = torch.empty((heads * rows, nb), dtype=torch.float32, device=self.device)
+        partner = self.partner
+        if partner is None:
+            raise RuntimeError("the LSE relay needs two islands")
+        quant_owner_blocks_int8_blk32(p, self._lse_owners, q_all, s_all,
+                                      rows=rows, hpr=hpr, width=width,
+                                      owner_bounds=self._lse_owners_bounds)
+
+        def block(owner, offset):
+            first = owner * n
+            return ((offset, q_all[first].data_ptr(), n * width),
+                    (offset + soff, s_all[first].data_ptr(), sbytes),
+                    (offset + self.lse_part, lse_major[owner * hpr].data_ptr(), lse_bytes))
+
+        bank = self._bank("lse")
+        self._start()
+        for dest in self.local:
+            other = relay_partner(dest, self.world, len(self.local) + 1)
+            copies = (*block(dest, self._lse_offset(bank, 0, me)),
+                      *block(other, self._lse_offset(bank, 1, me)))
+            self._send_block(self._local_stream, dest, copies, (me,), "lse", ("lse1", dest))
+        first0 = self.lse_base + (bank * 2 + 0) * self.world * self.lse_slot
+        first1 = self.lse_base + (bank * 2 + 1) * self.world * self.lse_slot
+        half0 = self._memory[first0:first0 + self.world * self.lse_slot].view(torch.int8)
+        half1 = self._memory[first1:first1 + self.world * self.lse_slot].view(torch.int8)
+        self._await_all("lse", self.local)
+        switch_ranks = tuple(sorted((me, *self.local)))
+        q = torch.empty((n, width), dtype=torch.int8, device=self.device)
+        s = torch.empty((n, nb), dtype=torch.float32, device=self.device)
+        out_lse = torch.empty((hpr, rows), dtype=torch.float32, device=self.device)
+        lse_switch_merge_partner_int8_blk32(p, lse_major, half1,
+                                            rows=rows, hpr=hpr, width=width, soff=soff,
+                                            lse_part=self.lse_part, slot_stride=self.lse_slot,
+                                            switch_ranks=switch_ranks, me=me, partner=partner,
+                                            q=q, s=s, out_lse=out_lse)
+        main = torch.cuda.current_stream()
+        merged = self._event("lse-merged")
+        merged.record(main)
+        self._cross_stream.wait_event(merged)
+        base = self._lse_offset(bank, 0, me)
+        self._send_block(self._cross_stream, partner,
+                         ((base, q.data_ptr(), n * width), (base + soff, s.data_ptr(), sbytes),
+                          (base + self.lse_part, out_lse.data_ptr(), lse_bytes)),
+                         (me,), "lse", ("lse2", partner))
+        mine = torch.empty((hpr, rows, width), dtype=torch.float32, device=self.device)
+        mine_lse = torch.empty((hpr, rows), dtype=torch.float32, device=self.device)
+        lse_switch_merge_mine_int8_blk32(p, lse_major, half0,
+                                         rows=rows, hpr=hpr, width=width, soff=soff,
+                                         lse_part=self.lse_part, slot_stride=self.lse_slot,
+                                         switch_ranks=switch_ranks, me=me,
+                                         mine=mine, mine_lse=mine_lse)
+        self._await("lse", partner)
+        out = torch.empty((rows, hpr, width), dtype=partials.dtype, device=self.device)
+        out_lse_rows = torch.empty((rows, hpr), dtype=torch.float32, device=self.device)
+        lse_final_merge_int8_blk32(mine, mine_lse, half0,
+                                   rows=rows, hpr=hpr, width=width, soff=soff,
+                                   lse_part=self.lse_part, slot_stride=self.lse_slot,
+                                   partner=partner, out=out, out_lse=out_lse_rows)
+        self._drain()
+        return out, out_lse_rows
+
     def lse_reduce_scatter(self, partials, lses, *, relay=False):
         """`[rows, heads, width]` partials + `[rows, heads]` base-2 LSE over
         ALL heads -> this rank's merged head shard `(out, lse)`."""
+        if relay and self._wire_int8_blk32():
+            return self._lse_relay_int8_blk32_fused(partials, lses)
         if relay and self._wire_int8():
             if self._lse_fuse():
                 return self._lse_relay_int8_fused(partials, lses)
@@ -1462,6 +1554,12 @@ class CeExchange:
         return SWITCHES.get("wire") == "int8"
 
     @staticmethod
+    def _wire_int8_blk32():
+        from .runtime import SWITCHES
+
+        return SWITCHES.get("wire") == "int8_blk32"
+
+    @staticmethod
     def _lse_fuse():
         """N4a: the fused dequant-merge-requant LSE relay (bit-exact vs
         `_lse_relay_int8`; `HY4_LSE_FUSE=off` is the untouched legacy chain)."""
@@ -1527,17 +1625,74 @@ class CeExchange:
         # the wire, and the absorb GEMM's `q_nope` slice is disjoint-stride.
         return out
 
+    def _all_gather_heads_int8_blk32(self, local, *, relay):
+        """Block-32 INT8 head gather (`HY4_WIRE=int8_blk32`): one FP32 scale per
+        32 values (separating `q_nope` and `q_rope` cleanly), head-major output."""
+        from .fused_ops import dequant_slots_int8_blk32, quant_rows_int8
+
+        rows, hpr, width = (int(v) for v in local.shape)
+        if width % 32 != 0:
+            raise ValueError(f"int8_blk32 head gather requires width % 32 == 0, got {width}")
+        nb = width // 32
+        n = rows * hpr
+        soff = self._align(n * width)
+        sbytes = n * nb * 4
+        nbytes = soff + sbytes
+        if nbytes > self.gather_slot:
+            raise ValueError(f"int8_blk32 gather slot overflow: {nbytes} > {self.gather_slot}")
+        me = self.rank
+        bank = self._bank("gather")
+
+        def offset(origin):
+            return self.gather_base + (bank * self.world + origin) * self.gather_slot
+
+        slots = self._memory[offset(0):offset(0) + self.world * self.gather_slot] \
+            .view(self.world, self.gather_slot)
+        mine = slots[me]
+        q_own = mine[:n * width].view(torch.int8).view(n * nb, 32)
+        s_own = mine[soff:soff + sbytes].view(torch.float32)
+        quant_rows_int8(local.contiguous().view(n * nb, 32), q_own, s_own)
+        self._start()
+        own = ((offset(me), mine.data_ptr(), nbytes),)
+        if not relay:
+            for dest in (*self.cross, *self.local):
+                stream = self._cross_stream if dest in self.cross else self._local_stream
+                self._send_block(stream, dest, own, (me,), "gather", ("gather", dest))
+        else:
+            partner = self.partner
+            if partner is None:
+                raise RuntimeError("the gather relay needs two islands")
+            self._send_block(self._cross_stream, partner, own, (me,), "gather", ("g-x", partner))
+            with torch.cuda.stream(self._local_stream):
+                self._await("gather", partner, relay=True)
+            both = (
+                (offset(me), mine.data_ptr(), nbytes),
+                (offset(partner), self.ptrs[me] + offset(partner), nbytes),
+            )
+            for dest in self.local:
+                self._send_block(self._local_stream, dest, both, (me, partner), "gather",
+                                 ("g-both", dest))
+        out = torch.empty((self.world * hpr, rows, width), dtype=torch.bfloat16,
+                          device=self.device)
+        self._await_all("gather", (*self.cross, *self.local))
+        dequant_slots_int8_blk32(slots, self._all_sources, soff, n, width, out, self._all_sources,
+                                 hpr=hpr, rows=rows)
+        self._drain()
+        return out
+
     @property
     def gather_head_major(self):
         """Option 1 (PERF-PLAN.md Step 3): head-major `[heads, rows, width]` on
         the INT8 wire and on the fused exact-BF16 path (zero-copy local absorb)."""
-        return self._wire_int8() or self._lse_fuse()
+        return self._wire_int8() or self._wire_int8_blk32() or self._lse_fuse()
 
     def all_gather_heads(self, local, *, relay=False):
         """`[rows, heads // world, width]` -> rank-major heads.
 
         Head-major `[heads, rows, width]` when `gather_head_major` is True,
         row-major `[rows, heads, width]` otherwise."""
+        if self._wire_int8_blk32():
+            return self._all_gather_heads_int8_blk32(local, relay=relay)
         if self._wire_int8():
             return self._all_gather_heads_int8(local, relay=relay)
         rows, hpr, width = (int(v) for v in local.shape)

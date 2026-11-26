@@ -22,7 +22,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-__all__ = ["dequant_rows_int8", "dequant_slots_int8", "ihc_post_pre_split", "quant_rows_int8", "moe_route", "scores_only_select", "merge_head_major", "rms_norm", "rope_interleaved", "mrope_interleaved", "sigmoid_gate", "swiglu_f32", "store_owned_rows", "candidate_pick", "rms_norm_tree", "index_key_prep", "latent_prep", "expand_gate", "index_scores_fused", "index_scores_prefill_fused", "quant_owner_blocks_int8", "lse_switch_merge_int8", "lse_final_merge_int8", "copy_slots_bf16_head_major", "lse_switch_merge_bf16", "lse_final_merge_bf16", "prefetch_weight_l2", "dfly_build_sparse_indices"]
+__all__ = ["dequant_rows_int8", "dequant_slots_int8", "dequant_slots_int8_blk32", "ihc_post_pre_split", "quant_rows_int8", "moe_route", "scores_only_select", "merge_head_major", "rms_norm", "rope_interleaved", "mrope_interleaved", "sigmoid_gate", "swiglu_f32", "store_owned_rows", "candidate_pick", "rms_norm_tree", "index_key_prep", "latent_prep", "expand_gate", "index_scores_fused", "index_scores_prefill_fused", "quant_owner_blocks_int8", "quant_owner_blocks_int8_blk32", "lse_switch_merge_int8", "lse_switch_merge_partner_int8", "lse_switch_merge_mine_int8", "lse_switch_merge_partner_int8_blk32", "lse_switch_merge_mine_int8_blk32", "lse_final_merge_int8", "lse_final_merge_int8_blk32", "copy_slots_bf16_head_major", "lse_switch_merge_bf16", "lse_final_merge_bf16", "prefetch_weight_l2", "dfly_build_sparse_indices"]
 
 _INV_FREQ = {}
 
@@ -2177,6 +2177,442 @@ def lse_switch_merge_int8(partials, lse_major, half0, half1, *, rows, hpr, width
         n, int(rows), int(width),
         HPR=int(hpr), ME=int(me), PARTNER=int(partner),
         SWITCH=switch, NS=ns, BLOCK_W=block)
+
+
+@triton.jit
+def _lse_switch_merge_partner_int8_kernel(
+    p_ptr, p_row_stride, p_head_stride, lse_ptr,
+    half1, SLOT, SOFF, LOFF,
+    q_ptr, s_ptr, out_lse_ptr,
+    N, ROWS, W,
+    HPR: tl.constexpr, ME: tl.constexpr, PARTNER: tl.constexpr,
+    SWITCH: tl.constexpr, NS: tl.constexpr, BLOCK_W: tl.constexpr,
+):
+    """Partner-only half of `_lse_switch_merge_kernel` so the cross-island INT8
+    transfer starts while this rank merges its own heads."""
+    hr = tl.program_id(0)
+    h = hr // ROWS
+    row = hr % ROWS
+    c = tl.arange(0, BLOCK_W)
+    mask = c < W
+    block_off = (hr * W + c).to(tl.int64)
+
+    peak = _lse_src_lv(half1, SLOT, SOFF, LOFF, SWITCH[0], PARTNER,
+                       lse_ptr, h, row, hr, HPR, ROWS, ME)
+    for s in tl.static_range(1, NS):
+        lv = _lse_src_lv(half1, SLOT, SOFF, LOFF, SWITCH[s], PARTNER,
+                         lse_ptr, h, row, hr, HPR, ROWS, ME)
+        peak = tl.maximum(peak, lv)
+    finite = (peak == peak) & (peak != float("inf")) & (peak != float("-inf"))
+    peak = tl.where(finite, peak, 0.0)
+    total = 0.0
+    acc = tl.zeros((BLOCK_W,), dtype=tl.float32)
+    for s in tl.static_range(NS):
+        lv = _lse_src_lv(half1, SLOT, SOFF, LOFF, SWITCH[s], PARTNER,
+                         lse_ptr, h, row, hr, HPR, ROWS, ME)
+        pv = _lse_src_pv(half1, SLOT, SOFF, SWITCH[s], PARTNER,
+                         p_ptr, p_row_stride, p_head_stride,
+                         h, row, hr, c, W, HPR, ME, BLOCK_W)
+        w = libdevice.exp2(libdevice.sub_rn(lv, peak))
+        total = libdevice.add_rn(total, w)
+        acc = libdevice.add_rn(acc, libdevice.mul_rn(pv, w))
+    seen = total > 0
+    safe = tl.maximum(total, 1e-30)
+    theirs_out = tl.where(seen, libdevice.div_rn(acc, safe), 0.0)
+    theirs_lse = tl.where(seen, libdevice.add_rn(peak, libdevice.log2(safe)), float("-inf"))
+    tl.store(out_lse_ptr + hr, theirs_lse)
+    x = tl.cast(theirs_out, tl.bfloat16).to(tl.float32)
+    amax = tl.max(tl.abs(x), axis=0)
+    scale = tl.where(amax > 0, amax / 127.0, 1.0)
+    q = libdevice.rint(x / scale)
+    q = tl.minimum(tl.maximum(q, -127.0), 127.0)
+    tl.store(q_ptr + block_off, q.to(tl.int8), mask=mask)
+    tl.store(s_ptr + hr, scale)
+
+
+@triton.jit
+def _lse_switch_merge_mine_int8_kernel(
+    p_ptr, p_row_stride, p_head_stride, lse_ptr,
+    half0, SLOT, SOFF, LOFF,
+    mine_ptr, mine_lse_ptr,
+    N, ROWS, W,
+    HPR: tl.constexpr, ME: tl.constexpr,
+    SWITCH: tl.constexpr, NS: tl.constexpr, BLOCK_W: tl.constexpr,
+):
+    """Own-heads half of `_lse_switch_merge_kernel`, overlapped with the
+    cross-island INT8 transfer of partner heads."""
+    hr = tl.program_id(0)
+    h = hr // ROWS
+    row = hr % ROWS
+    c = tl.arange(0, BLOCK_W)
+    mask = c < W
+    block_off = (hr * W + c).to(tl.int64)
+
+    peak = _lse_src_lv(half0, SLOT, SOFF, LOFF, SWITCH[0], ME,
+                       lse_ptr, h, row, hr, HPR, ROWS, ME)
+    for s in tl.static_range(1, NS):
+        lv = _lse_src_lv(half0, SLOT, SOFF, LOFF, SWITCH[s], ME,
+                         lse_ptr, h, row, hr, HPR, ROWS, ME)
+        peak = tl.maximum(peak, lv)
+    finite = (peak == peak) & (peak != float("inf")) & (peak != float("-inf"))
+    peak = tl.where(finite, peak, 0.0)
+    total = 0.0
+    acc = tl.zeros((BLOCK_W,), dtype=tl.float32)
+    for s in tl.static_range(NS):
+        lv = _lse_src_lv(half0, SLOT, SOFF, LOFF, SWITCH[s], ME,
+                         lse_ptr, h, row, hr, HPR, ROWS, ME)
+        pv = _lse_src_pv(half0, SLOT, SOFF, SWITCH[s], ME,
+                         p_ptr, p_row_stride, p_head_stride,
+                         h, row, hr, c, W, HPR, ME, BLOCK_W)
+        w = libdevice.exp2(libdevice.sub_rn(lv, peak))
+        total = libdevice.add_rn(total, w)
+        acc = libdevice.add_rn(acc, libdevice.mul_rn(pv, w))
+    seen = total > 0
+    safe = tl.maximum(total, 1e-30)
+    mine_out = tl.where(seen, libdevice.div_rn(acc, safe), 0.0)
+    mine_lse = tl.where(seen, libdevice.add_rn(peak, libdevice.log2(safe)), float("-inf"))
+    tl.store(mine_ptr + block_off, mine_out, mask=mask)
+    tl.store(mine_lse_ptr + hr, mine_lse)
+
+
+def lse_switch_merge_partner_int8(partials, lse_major, half1, *, rows, hpr, width,
+                                  soff, lse_part, slot_stride, switch_ranks, me, partner,
+                                  q, s, out_lse):
+    """Partner-heads half of `lse_switch_merge_int8` (bit-identical output)."""
+    switch = tuple(int(v) for v in switch_ranks)
+    ns = len(switch)
+    if ns < 1 or int(me) not in switch or len(set(switch)) != ns:
+        raise ValueError(f"invalid switch_ranks {switch} for me={int(me)}")
+    n = int(hpr) * int(rows)
+    if partials.stride(2) != 1:
+        partials = partials.contiguous()
+    block = triton.next_power_of_2(width)
+    _lse_switch_merge_partner_int8_kernel[(n,)](
+        partials, partials.stride(0), partials.stride(1), lse_major,
+        half1, int(slot_stride), int(soff), int(lse_part),
+        q, s, out_lse,
+        n, int(rows), int(width),
+        HPR=int(hpr), ME=int(me), PARTNER=int(partner),
+        SWITCH=switch, NS=ns, BLOCK_W=block)
+
+
+def lse_switch_merge_mine_int8(partials, lse_major, half0, *, rows, hpr, width,
+                               soff, lse_part, slot_stride, switch_ranks, me,
+                               mine, mine_lse):
+    """Own-heads half of `lse_switch_merge_int8` (bit-identical output)."""
+    switch = tuple(int(v) for v in switch_ranks)
+    ns = len(switch)
+    if ns < 1 or int(me) not in switch or len(set(switch)) != ns:
+        raise ValueError(f"invalid switch_ranks {switch} for me={int(me)}")
+    n = int(hpr) * int(rows)
+    if partials.stride(2) != 1:
+        partials = partials.contiguous()
+    block = triton.next_power_of_2(width)
+    _lse_switch_merge_mine_int8_kernel[(n,)](
+        partials, partials.stride(0), partials.stride(1), lse_major,
+        half0, int(slot_stride), int(soff), int(lse_part),
+        mine, mine_lse,
+        n, int(rows), int(width),
+        HPR=int(hpr), ME=int(me),
+        SWITCH=switch, NS=ns, BLOCK_W=block)
+
+
+# --------------------------------------------------------------------------
+# Block-32 INT8 CE wire (`HY4_WIRE=int8_blk32`): one FP32 scale per 32
+# elements (`288 B` vs `512 B` BF16 = 1.78x wire compression). Aligns cleanly
+# with `[q_nope(192) | q_rope(64)]` (6 + 2 blocks) and `v_head_dim=256` (8
+# blocks), eliminating cross-subvector outlier crushing (7x lower `q_nope`
+# error than scalar per-row INT8).
+# --------------------------------------------------------------------------
+@triton.jit
+def _dequant_slots_blk32_kernel(base_ptr, src_ptr, dst_ptr, out_ptr, N, W, SLOT, SOFF,
+                                HPR, QROWS, NB_REAL, BLOCK_W: tl.constexpr, ROWS: tl.constexpr):
+    k = tl.program_id(1)
+    slot = tl.load(src_ptr + k).to(tl.int64)
+    dst = tl.load(dst_ptr + k).to(tl.int64)
+    r = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    c = tl.arange(0, BLOCK_W)
+    mask = (r[:, None] < N) & (c[None, :] < W)
+    q_base = base_ptr + slot * SLOT
+    q = tl.load(q_base + r[:, None].to(tl.int64) * W + c[None, :], mask=mask, other=0).to(tl.float32)
+    s_base = (base_ptr + slot * SLOT + SOFF).to(tl.pointer_type(tl.float32))
+    blk = c // 32
+    sc = tl.load(s_base + r[:, None].to(tl.int64) * NB_REAL + blk[None, :], mask=mask, other=0.0)
+    off = ((dst * HPR + r % HPR) * QROWS + r // HPR).to(tl.int64) * W
+    tl.store(out_ptr + off[:, None] + c[None, :], (q * sc).to(tl.bfloat16), mask=mask)
+
+
+def dequant_slots_int8_blk32(slots, sources, soff, n, width, out, dests, *, hpr, rows):
+    """Dequantize block-32 INT8 gather slots straight into head-major
+    `[world * hpr, rows, width]` BF16."""
+    if int(width) % 32 != 0:
+        raise ValueError(f"dequant_slots_int8_blk32 requires width % 32 == 0, got {width}")
+    if int(hpr) * int(rows) != int(n):
+        raise ValueError("dequant_slots_int8_blk32 requires hpr * rows == n")
+    k = int(sources.numel())
+    nb = int(width) // 32
+    block_w = triton.next_power_of_2(width)
+    rows_per_block = max(1, 4096 // block_w)
+    _dequant_slots_blk32_kernel[(triton.cdiv(n, rows_per_block), k)](
+        slots.view(torch.int8), sources, dests, out, int(n), int(width),
+        int(slots.stride(0)), int(soff), int(hpr), int(rows), nb,
+        BLOCK_W=block_w, ROWS=rows_per_block, num_warps=4)
+
+
+@triton.jit
+def _lse_quant_owners_blk32_kernel(x_ptr, sr, sh, owners_ptr, q_ptr, s_ptr,
+                                   N, ROWS, HPR, W, NB_REAL,
+                                   BLOCK_W: tl.constexpr, NB: tl.constexpr,
+                                   ROWS_PER: tl.constexpr):
+    k = tl.program_id(1)
+    owner = tl.load(owners_ptr + k).to(tl.int64)
+    r = tl.program_id(0) * ROWS_PER + tl.arange(0, ROWS_PER)
+    c = tl.arange(0, BLOCK_W)
+    mask = (r[:, None] < N) & (c[None, :] < W)
+    h = r // ROWS
+    row = r % ROWS
+    head = owner * HPR + h
+    x = tl.load(x_ptr + row[:, None].to(tl.int64) * sr
+                + head[:, None].to(tl.int64) * sh + c[None, :],
+                mask=mask, other=0.0).to(tl.float32)
+    x_blk = tl.reshape(x, (ROWS_PER, NB, 32))
+    amax = tl.max(tl.abs(x_blk), axis=2)
+    scale = tl.where(amax > 0, amax / 127.0, 1.0)
+    q_blk = tl.minimum(tl.maximum(libdevice.rint(x_blk / scale[:, :, None]), -127.0), 127.0)
+    q = tl.reshape(q_blk, (ROWS_PER, BLOCK_W))
+    out_row = owner * N + r
+    tl.store(q_ptr + out_row[:, None].to(tl.int64) * W + c[None, :], q.to(tl.int8), mask=mask)
+    b = tl.arange(0, NB)
+    smask = (r[:, None] < N) & (b[None, :] < NB_REAL)
+    tl.store(s_ptr + out_row[:, None].to(tl.int64) * NB_REAL + b[None, :], scale, mask=smask)
+
+
+def quant_owner_blocks_int8_blk32(x, owners, q_all, s_all, *, rows, hpr, width,
+                                  owner_bounds=None):
+    """Block-32 INT8 quantization of LSE forwarded owner blocks into
+    `q_all [heads * rows, width]` int8 and `s_all [heads * rows, width // 32]` FP32."""
+    if int(width) % 32 != 0:
+        raise ValueError(f"quant_owner_blocks_int8_blk32 requires width % 32 == 0, got {width}")
+    n = int(hpr) * int(rows)
+    k = int(owners.numel())
+    if k == 0:
+        return
+    if x.stride(2) != 1:
+        x = x.contiguous()
+    if owner_bounds is not None:
+        lo, hi = int(owner_bounds[0]), int(owner_bounds[1])
+    else:
+        lo, hi = int(owners.min()), int(owners.max())
+    if lo < 0 or (hi + 1) * int(hpr) > int(x.shape[1]):
+        raise ValueError(f"owner blocks [{lo}..{hi}] outside x")
+    block_w = triton.next_power_of_2(width)
+    nb_real = int(width) // 32
+    nb = block_w // 32
+    rows_per = max(1, 4096 // block_w)
+    _lse_quant_owners_blk32_kernel[(triton.cdiv(n, rows_per), k)](
+        x, x.stride(0), x.stride(1), owners, q_all, s_all,
+        n, int(rows), int(hpr), int(width), nb_real,
+        BLOCK_W=block_w, NB=nb, ROWS_PER=rows_per, num_warps=4)
+
+
+@triton.jit
+def _lse_src_pv_blk32(base, SLOT, SOFF, src, owner,
+                      p_ptr, p_row_stride, p_head_stride,
+                      h, row, hr, c, W, NB_REAL,
+                      HPR: tl.constexpr, SELF: tl.constexpr, BLOCK_W: tl.constexpr):
+    if src == SELF:
+        head = owner * HPR + h
+        pv = tl.load(p_ptr + row * p_row_stride + head * p_head_stride + c,
+                     mask=c < W, other=0.0).to(tl.float32)
+    else:
+        slot_q = (base + src * SLOT).to(tl.pointer_type(tl.int8))
+        slot_s = (base + src * SLOT + SOFF).to(tl.pointer_type(tl.float32))
+        qv = tl.load(slot_q + hr.to(tl.int64) * W + c, mask=c < W, other=0).to(tl.float32)
+        sc = tl.load(slot_s + hr.to(tl.int64) * NB_REAL + (c // 32), mask=c < W, other=0.0)
+        pv = tl.cast(qv * sc, tl.bfloat16).to(tl.float32)
+    return pv
+
+
+@triton.jit
+def _lse_switch_merge_partner_int8_blk32_kernel(
+    p_ptr, p_row_stride, p_head_stride, lse_ptr,
+    half1, SLOT, SOFF, LOFF,
+    q_ptr, s_ptr, out_lse_ptr,
+    N, ROWS, W, NB_REAL,
+    HPR: tl.constexpr, ME: tl.constexpr, PARTNER: tl.constexpr,
+    SWITCH: tl.constexpr, NS: tl.constexpr, BLOCK_W: tl.constexpr, NB: tl.constexpr,
+):
+    hr = tl.program_id(0)
+    h = hr // ROWS
+    row = hr % ROWS
+    c = tl.arange(0, BLOCK_W)
+    mask = c < W
+    block_off = (hr * W + c).to(tl.int64)
+
+    peak = _lse_src_lv(half1, SLOT, SOFF, LOFF, SWITCH[0], PARTNER,
+                       lse_ptr, h, row, hr, HPR, ROWS, ME)
+    for s in tl.static_range(1, NS):
+        lv = _lse_src_lv(half1, SLOT, SOFF, LOFF, SWITCH[s], PARTNER,
+                         lse_ptr, h, row, hr, HPR, ROWS, ME)
+        peak = tl.maximum(peak, lv)
+    finite = (peak == peak) & (peak != float("inf")) & (peak != float("-inf"))
+    peak = tl.where(finite, peak, 0.0)
+    total = 0.0
+    acc = tl.zeros((BLOCK_W,), dtype=tl.float32)
+    for s in tl.static_range(NS):
+        lv = _lse_src_lv(half1, SLOT, SOFF, LOFF, SWITCH[s], PARTNER,
+                         lse_ptr, h, row, hr, HPR, ROWS, ME)
+        pv = _lse_src_pv_blk32(half1, SLOT, SOFF, SWITCH[s], PARTNER,
+                               p_ptr, p_row_stride, p_head_stride,
+                               h, row, hr, c, W, NB_REAL, HPR, ME, BLOCK_W)
+        w = libdevice.exp2(libdevice.sub_rn(lv, peak))
+        total = libdevice.add_rn(total, w)
+        acc = libdevice.add_rn(acc, libdevice.mul_rn(pv, w))
+    seen = total > 0
+    safe = tl.maximum(total, 1e-30)
+    theirs_out = tl.where(seen, libdevice.div_rn(acc, safe), 0.0)
+    theirs_lse = tl.where(seen, libdevice.add_rn(peak, libdevice.log2(safe)), float("-inf"))
+    tl.store(out_lse_ptr + hr, theirs_lse)
+    x = tl.where(mask, tl.cast(theirs_out, tl.bfloat16).to(tl.float32), 0.0)
+    x_blk = tl.reshape(x, (NB, 32))
+    amax = tl.max(tl.abs(x_blk), axis=1)
+    scale = tl.where(amax > 0, amax / 127.0, 1.0)
+    q_blk = tl.minimum(tl.maximum(libdevice.rint(x_blk / scale[:, None]), -127.0), 127.0)
+    q = tl.reshape(q_blk, (BLOCK_W,))
+    tl.store(q_ptr + block_off, q.to(tl.int8), mask=mask)
+    b = tl.arange(0, NB)
+    tl.store(s_ptr + hr.to(tl.int64) * NB_REAL + b, scale, mask=b < NB_REAL)
+
+
+@triton.jit
+def _lse_switch_merge_mine_int8_blk32_kernel(
+    p_ptr, p_row_stride, p_head_stride, lse_ptr,
+    half0, SLOT, SOFF, LOFF,
+    mine_ptr, mine_lse_ptr,
+    N, ROWS, W, NB_REAL,
+    HPR: tl.constexpr, ME: tl.constexpr,
+    SWITCH: tl.constexpr, NS: tl.constexpr, BLOCK_W: tl.constexpr,
+):
+    hr = tl.program_id(0)
+    h = hr // ROWS
+    row = hr % ROWS
+    c = tl.arange(0, BLOCK_W)
+    mask = c < W
+    block_off = (hr * W + c).to(tl.int64)
+
+    peak = _lse_src_lv(half0, SLOT, SOFF, LOFF, SWITCH[0], ME,
+                       lse_ptr, h, row, hr, HPR, ROWS, ME)
+    for s in tl.static_range(1, NS):
+        lv = _lse_src_lv(half0, SLOT, SOFF, LOFF, SWITCH[s], ME,
+                         lse_ptr, h, row, hr, HPR, ROWS, ME)
+        peak = tl.maximum(peak, lv)
+    finite = (peak == peak) & (peak != float("inf")) & (peak != float("-inf"))
+    peak = tl.where(finite, peak, 0.0)
+    total = 0.0
+    acc = tl.zeros((BLOCK_W,), dtype=tl.float32)
+    for s in tl.static_range(NS):
+        lv = _lse_src_lv(half0, SLOT, SOFF, LOFF, SWITCH[s], ME,
+                         lse_ptr, h, row, hr, HPR, ROWS, ME)
+        pv = _lse_src_pv_blk32(half0, SLOT, SOFF, SWITCH[s], ME,
+                               p_ptr, p_row_stride, p_head_stride,
+                               h, row, hr, c, W, NB_REAL, HPR, ME, BLOCK_W)
+        w = libdevice.exp2(libdevice.sub_rn(lv, peak))
+        total = libdevice.add_rn(total, w)
+        acc = libdevice.add_rn(acc, libdevice.mul_rn(pv, w))
+    seen = total > 0
+    safe = tl.maximum(total, 1e-30)
+    mine_out = tl.where(seen, libdevice.div_rn(acc, safe), 0.0)
+    mine_lse = tl.where(seen, libdevice.add_rn(peak, libdevice.log2(safe)), float("-inf"))
+    tl.store(mine_ptr + block_off, mine_out, mask=mask)
+    tl.store(mine_lse_ptr + hr, mine_lse)
+
+
+@triton.jit
+def _lse_final_merge_int8_blk32_kernel(
+    mine4_ptr, mine4_lse_ptr, base0, SLOT, SOFF, LOFF,
+    out_ptr, out_lse_ptr, N, ROWS, W, NB_REAL,
+    HPR: tl.constexpr, PARTNER: tl.constexpr, BLOCK_W: tl.constexpr,
+):
+    hr = tl.program_id(0)
+    h = hr // ROWS
+    row = hr % ROWS
+    c = tl.arange(0, BLOCK_W)
+    mask = c < W
+    l0 = tl.load(mine4_lse_ptr + hr)
+    p0 = tl.load(mine4_ptr + hr.to(tl.int64) * W + c, mask=mask, other=0.0)
+    slot_q = (base0 + PARTNER * SLOT).to(tl.pointer_type(tl.int8))
+    slot_s = (base0 + PARTNER * SLOT + SOFF).to(tl.pointer_type(tl.float32))
+    slot_l = (base0 + PARTNER * SLOT + LOFF).to(tl.pointer_type(tl.float32))
+    l1 = tl.load(slot_l + hr)
+    qv = tl.load(slot_q + hr.to(tl.int64) * W + c, mask=mask, other=0).to(tl.float32)
+    sc = tl.load(slot_s + hr.to(tl.int64) * NB_REAL + (c // 32), mask=mask, other=0.0)
+    p1 = tl.cast(qv * sc, tl.bfloat16).to(tl.float32)
+    out, lse = _lse_merge2_fp32(l0, l1, p0, p1, BLOCK_W)
+    tl.store(out_ptr + (row * HPR + h).to(tl.int64) * W + c,
+             tl.cast(out, tl.bfloat16), mask=mask)
+    tl.store(out_lse_ptr + row * HPR + h, lse)
+
+
+def lse_switch_merge_partner_int8_blk32(partials, lse_major, half1, *, rows, hpr, width,
+                                        soff, lse_part, slot_stride, switch_ranks, me, partner,
+                                        q, s, out_lse):
+    """Block-32 INT8 partner-heads phase-1 switch merge."""
+    if int(width) % 32 != 0:
+        raise ValueError(f"lse_switch_merge_partner_int8_blk32 requires width % 32 == 0, got {width}")
+    switch = tuple(int(v) for v in switch_ranks)
+    ns = len(switch)
+    if ns < 1 or int(me) not in switch or len(set(switch)) != ns:
+        raise ValueError(f"invalid switch_ranks {switch} for me={int(me)}")
+    n = int(hpr) * int(rows)
+    if partials.stride(2) != 1:
+        partials = partials.contiguous()
+    block = triton.next_power_of_2(width)
+    nb_real = int(width) // 32
+    _lse_switch_merge_partner_int8_blk32_kernel[(n,)](
+        partials, partials.stride(0), partials.stride(1), lse_major,
+        half1, int(slot_stride), int(soff), int(lse_part),
+        q, s, out_lse,
+        n, int(rows), int(width), nb_real,
+        HPR=int(hpr), ME=int(me), PARTNER=int(partner),
+        SWITCH=switch, NS=ns, BLOCK_W=block, NB=block // 32)
+
+
+def lse_switch_merge_mine_int8_blk32(partials, lse_major, half0, *, rows, hpr, width,
+                                     soff, lse_part, slot_stride, switch_ranks, me,
+                                     mine, mine_lse):
+    """Block-32 INT8 own-heads phase-1 switch merge."""
+    if int(width) % 32 != 0:
+        raise ValueError(f"lse_switch_merge_mine_int8_blk32 requires width % 32 == 0, got {width}")
+    switch = tuple(int(v) for v in switch_ranks)
+    ns = len(switch)
+    if ns < 1 or int(me) not in switch or len(set(switch)) != ns:
+        raise ValueError(f"invalid switch_ranks {switch} for me={int(me)}")
+    n = int(hpr) * int(rows)
+    if partials.stride(2) != 1:
+        partials = partials.contiguous()
+    block = triton.next_power_of_2(width)
+    nb_real = int(width) // 32
+    _lse_switch_merge_mine_int8_blk32_kernel[(n,)](
+        partials, partials.stride(0), partials.stride(1), lse_major,
+        half0, int(slot_stride), int(soff), int(lse_part),
+        mine, mine_lse,
+        n, int(rows), int(width), nb_real,
+        HPR=int(hpr), ME=int(me),
+        SWITCH=switch, NS=ns, BLOCK_W=block)
+
+
+def lse_final_merge_int8_blk32(mine4, mine4_lse, base0, *, rows, hpr, width,
+                               soff, lse_part, slot_stride, partner, out, out_lse):
+    """Block-32 INT8 phase-2 pair merge writing row-major `[rows, hpr, width]` BF16."""
+    if int(width) % 32 != 0:
+        raise ValueError(f"lse_final_merge_int8_blk32 requires width % 32 == 0, got {width}")
+    n = int(hpr) * int(rows)
+    block = triton.next_power_of_2(width)
+    nb_real = int(width) // 32
+    _lse_final_merge_int8_blk32_kernel[(n,)](
+        mine4, mine4_lse, base0, int(slot_stride), int(soff), int(lse_part),
+        out, out_lse, n, int(rows), int(width), nb_real,
+        HPR=int(hpr), PARTNER=int(partner), BLOCK_W=block)
 
 
 def lse_final_merge_int8(mine4, mine4_lse, base0, *, rows, hpr, width,

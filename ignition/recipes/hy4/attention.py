@@ -954,7 +954,13 @@ class Hy4LayerAttention:
                               rounding_mode="floor")
             widest = max((known["owned_max"] if known is not None
                           else int(owned.max())) if count else 0, topk)
-        block = max(1, self.INDEX_CANDIDATE_BLOCK_BYTES // (widest * 20))
+        # With `fast_topk` (`run_row_topk`), the transient is only the FP32
+        # `[rows, widest]` logits (4 B/elem, no 20 B/elem `torch.topk` sort
+        # copies), so sizing at 8 B/elem keeps a full 2048-row chunk unsliced
+        # through 128k context (16,384 owned keys/rank = 128 MiB/lane).
+        bytes_per_entry = (8 if (visible.is_cuda and trim and diet("diet2")
+                                 and SWITCHES_get("fast_topk") == "on") else 20)
+        block = max(1, self.INDEX_CANDIDATE_BLOCK_BYTES // (widest * bytes_per_entry))
         if count > block:
             parts = [self.local_candidates(
                 x[start:start + block], q_resid[start:start + block],

@@ -78,6 +78,7 @@ class Boundary:
         self.released = []                # (experts, plan) per release_scale_templates call
         self.calls = 0
         self.storage = []                 # (plan handle, scale storage planes) per kernel call
+        self.a4_calls = []                # (plan handle, a4_prefill) per kernel call
 
     def prepared_moe_out(self, a, weights, ids, output, scratch, scale_inputs, storage,
                          handle, input_scales_static, fast_math, activation_amax,
@@ -85,6 +86,7 @@ class Boundary:
                          a4_prefill):
         self.calls += 1
         self.storage.append((handle, len(storage)))
+        self.a4_calls.append((handle, bool(a4_prefill)))
         output.zero_()
 
     def release_scale_templates(self, experts, plan):
@@ -145,13 +147,14 @@ def _experts(csf):
                            plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="group")))
 
 
-def _layers(csf, count=3):
+def _layers(csf, count=3, a4_prefill=False):
     from ignition.recipes.hy4.moe import FusedRoutedExperts
 
     layers = []
     for index in range(count):
         routed = FusedRoutedExperts(_experts(csf), hidden=HIDDEN, top_k=TOP_K, device=CPU,
-                                    name=f"model.layers.{index + 1}.mlp.experts.fused")
+                                    name=f"model.layers.{index + 1}.mlp.experts.fused",
+                                    a4_prefill=a4_prefill)
         layers.append(SimpleNamespace(mlp=SimpleNamespace(routed=routed)))
     return layers
 
@@ -278,6 +281,7 @@ def test_router_mm_prefill_bf16_switch_is_allowed():
     from ignition.recipes.hy4 import runtime
 
     assert "prefill_bf16" in runtime.ALLOWED["router_mm"]
+    assert "int8_blk32" in runtime.ALLOWED["wire"]
 
 
 def test_rms_norm_out_parameter_matches_unfused():
@@ -319,3 +323,125 @@ def test_tc_gemv_workspace_presizes_and_retains_superseded_buffers():
         else:
             fused_ops._TC_GEMV_SCRATCH.pop(dev, None)
         del fused_ops._TC_GEMV_RETAINED[orig_ret_len:]
+
+
+def test_a4_prefill_with_csf_keeps_decode_ops_and_releases_all_scales(boundary, monkeypatch):
+    """Calibrated A4 prefill (`small_scratch`) still wires `HY4_MOE_DECODE_OP`
+    so decode rows stay on small-M split-K A16 ops, intermediate rows use
+    `small_op` A16, prefill rows use A4, and all arenas release scale templates."""
+    from ignition.recipes.hy4.runtime import SWITCHES
+
+    monkeypatch.setenv("HY4_MOE_A4_MIN_ROWS", "32")
+    layers = _layers(csf=True, count=2, a4_prefill=True)
+    _, scratch, small = _wire(layers)
+    assert small is not None
+    assert scratch.arena.frozen and scratch.arena.nbytes == 0
+    assert small.arena.frozen and small.arena.nbytes == 0
+    for layer in layers:
+        routed = layer.mlp.routed
+        assert routed.small_op is not None and routed.small_tokens == 32
+        assert sorted(routed.decode_ops) == [1, 4, 16]
+    # Every op across both arenas (CAPACITY, small=32, decode=16/4/1) released once.
+    released = {(id(experts), plan.handle) for experts, plan in boundary.released}
+    assert len(boundary.released) == len(released) == 5 * len(layers)
+    assert released == {(id(layer.mlp.routed.experts), f"plan-{rows}")
+                        for layer in layers for rows in (CAPACITY, 32, 16, 4, 1)}
+
+    routed = layers[0].mlp.routed
+    before = SWITCHES.get("moe_decode_op")
+    SWITCHES["moe_decode_op"] = "on"
+    try:
+        boundary.a4_calls.clear()
+        for rows in (1, 4, 16, 24, 48):
+            routed.forward(torch.zeros((rows, HIDDEN), dtype=torch.bfloat16),
+                           torch.zeros((rows, TOP_K), dtype=torch.int64), torch.ones((rows, TOP_K)))
+    finally:
+        SWITCHES["moe_decode_op"] = before
+    assert boundary.a4_calls == [
+        ("plan-1", False),
+        ("plan-4", False),
+        ("plan-16", False),
+        ("plan-32", False),
+        (f"plan-{CAPACITY}", True),
+    ]
+
+
+def test_int8_blk32_ce_kernels_match_reference_on_cuda():
+    """Block-32 INT8 CE gather and partner-first LSE merge kernels reproduce
+    per-32-element quantized reference arithmetic bit for bit on CUDA."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA device required")
+    from ignition.recipes.hy4 import fused_ops as F
+
+    dev = torch.device("cuda")
+    gen = torch.Generator(device=dev).manual_seed(11)
+    rows, hpr, width, world = 32, 4, 256, 4
+    nb = width // 32
+    n = rows * hpr
+    soff = ((n * width + 255) // 256) * 256
+    sbytes = n * nb * 4
+    g_slot = ((soff + sbytes + 255) // 256) * 256
+    lse_part = ((n * width * 2 + 255) // 256) * 256
+    slot_stride = lse_part + ((n * 4 + 255) // 256) * 256
+
+    slots = torch.zeros((world, g_slot), dtype=torch.uint8, device=dev)
+    ref_gather = torch.empty((world * hpr, rows, width), dtype=torch.bfloat16, device=dev)
+    for rnk in range(world):
+        loc = torch.randn((rows, hpr, width), generator=gen, device=dev, dtype=torch.bfloat16)
+        loc[..., 192:] *= 8.0
+        q_own = slots[rnk, :n * width].view(torch.int8).view(n * nb, 32)
+        s_own = slots[rnk, soff:soff + sbytes].view(torch.float32)
+        F.quant_rows_int8(loc.contiguous().view(n * nb, 32), q_own, s_own)
+        dq = (q_own.float() * s_own.unsqueeze(-1)).to(torch.bfloat16).view(rows, hpr, width).permute(1, 0, 2)
+        ref_gather[rnk * hpr:(rnk + 1) * hpr].copy_(dq)
+    srcs = torch.arange(world, dtype=torch.int32, device=dev)
+    got_gather = torch.empty_like(ref_gather)
+    F.dequant_slots_int8_blk32(slots, srcs, soff, n, width, got_gather, srcs, hpr=hpr, rows=rows)
+    assert torch.equal(got_gather, ref_gather)
+
+    partials = torch.randn((rows, world * hpr, width), generator=gen, device=dev, dtype=torch.bfloat16)
+    lse_major = torch.randn((world * hpr, rows), generator=gen, device=dev, dtype=torch.float32) * 2.0
+    owners = torch.tensor([0, 2, 3], dtype=torch.int32, device=dev)
+    q_all = torch.empty((world * hpr * rows, width), dtype=torch.int8, device=dev)
+    s_all = torch.empty((world * hpr * rows, nb), dtype=torch.float32, device=dev)
+    F.quant_owner_blocks_int8_blk32(partials, owners, q_all, s_all, rows=rows, hpr=hpr, width=width)
+    for ow in owners.tolist():
+        hm = partials[:, ow * hpr:(ow + 1) * hpr, :].permute(1, 0, 2).contiguous().view(n * nb, 32)
+        qr = torch.empty((n * nb, 32), dtype=torch.int8, device=dev)
+        sr = torch.empty((n * nb,), dtype=torch.float32, device=dev)
+        F.quant_rows_int8(hm, qr, sr)
+        assert torch.equal(q_all[ow * n:(ow + 1) * n], qr.view(n, width))
+        assert torch.equal(s_all[ow * n:(ow + 1) * n], sr.view(n, nb))
+
+    # Partner-first split INT8 LSE merge matches monolithic lse_switch_merge_int8 bit-for-bit.
+    half0 = torch.zeros((world * slot_stride,), dtype=torch.int8, device=dev)
+    half1 = torch.zeros((world * slot_stride,), dtype=torch.int8, device=dev)
+    for hbuf in (half0, half1):
+        sv = hbuf.view(world, slot_stride)
+        for src in range(world):
+            sv[src, :n * width].random_(-120, 120)
+            sv[src, soff:soff + n * 4].view(torch.float32).fill_(0.04)
+            sv[src, lse_part:lse_part + n * 4].view(torch.float32).uniform_(-4.0, 4.0)
+    mine_ref = torch.empty((hpr, rows, width), dtype=torch.float32, device=dev)
+    ml_ref = torch.empty((hpr, rows), dtype=torch.float32, device=dev)
+    q_ref = torch.empty((n, width), dtype=torch.int8, device=dev)
+    s_ref = torch.empty((n,), dtype=torch.float32, device=dev)
+    ol_ref = torch.empty((hpr, rows), dtype=torch.float32, device=dev)
+    F.lse_switch_merge_int8(partials, lse_major, half0, half1, rows=rows, hpr=hpr, width=width,
+                            soff=soff, lse_part=lse_part, slot_stride=slot_stride,
+                            switch_ranks=(0, 1), me=1, partner=3,
+                            mine=mine_ref, mine_lse=ml_ref, q=q_ref, s=s_ref, out_lse=ol_ref)
+    mine_got = torch.empty_like(mine_ref)
+    ml_got = torch.empty_like(ml_ref)
+    q_got = torch.empty_like(q_ref)
+    s_got = torch.empty_like(s_ref)
+    ol_got = torch.empty_like(ol_ref)
+    F.lse_switch_merge_partner_int8(partials, lse_major, half1, rows=rows, hpr=hpr, width=width,
+                                    soff=soff, lse_part=lse_part, slot_stride=slot_stride,
+                                    switch_ranks=(0, 1), me=1, partner=3,
+                                    q=q_got, s=s_got, out_lse=ol_got)
+    F.lse_switch_merge_mine_int8(partials, lse_major, half0, rows=rows, hpr=hpr, width=width,
+                                 soff=soff, lse_part=lse_part, slot_stride=slot_stride,
+                                 switch_ranks=(0, 1), me=1, mine=mine_got, mine_lse=ml_got)
+    assert torch.equal(mine_ref, mine_got) and torch.equal(ml_ref, ml_got)
+    assert torch.equal(q_ref, q_got) and torch.equal(s_ref, s_got) and torch.equal(ol_ref, ol_got)
