@@ -532,6 +532,64 @@ def _index_scores_prefill_kernel(q_ptr, wt_ptr, key_ptr, owned_ptr, out_ptr, wid
             tl.store(out_row + w, logit, mask=w < width)
 
 
+@triton.jit
+def _index_scores_prefill_mr_kernel(
+    q_ptr, wt_ptr, key_ptr, owned_ptr, out_ptr, rows, width, out_stride,
+    R_TILE: tl.constexpr, H: tl.constexpr, D: tl.constexpr, BLOCK_W: tl.constexpr,
+    STEPS: tl.constexpr,
+):
+    """Multi-row key-reusing prefill indexer kernel: loads each key block once
+    for `R_TILE` query rows (bit-identical to `_index_scores_prefill_kernel`)."""
+    rb = tl.program_id(0).to(tl.int64)
+    wb_chunk = tl.program_id(1)
+    r0 = rb * R_TILE
+    w_chunk0 = wb_chunk * (STEPS * BLOCK_W)
+    h = tl.arange(0, H)
+    d = tl.arange(0, D)
+    max_owned = tl.full((), 0, dtype=tl.int64)
+    for dr in tl.static_range(R_TILE):
+        rr = r0 + dr
+        if rr < rows:
+            ov = tl.load(owned_ptr + rr)
+            max_owned = tl.maximum(max_owned, ov)
+    if w_chunk0 >= max_owned:
+        neg_inf = tl.full((BLOCK_W,), float("-inf"), dtype=tl.float32)
+        for s in tl.static_range(STEPS):
+            w = w_chunk0 + s * BLOCK_W + tl.arange(0, BLOCK_W)
+            wm = w < width
+            for dr in tl.static_range(R_TILE):
+                rr = r0 + dr
+                if rr < rows:
+                    tl.store(out_ptr + rr * out_stride + w, neg_inf, mask=wm)
+        return
+    for s in tl.static_range(STEPS):
+        w0 = w_chunk0 + s * BLOCK_W
+        if w0 < width:
+            w = w0 + tl.arange(0, BLOCK_W)
+            wm = w < width
+            if w0 >= max_owned:
+                neg_inf = tl.full((BLOCK_W,), float("-inf"), dtype=tl.float32)
+                for dr in tl.static_range(R_TILE):
+                    rr = r0 + dr
+                    if rr < rows:
+                        tl.store(out_ptr + rr * out_stride + w, neg_inf, mask=wm)
+            else:
+                live_any = wm & (w < max_owned)
+                keys = tl.load(key_ptr + w[:, None].to(tl.int64) * D + d[None, :],
+                               mask=live_any[:, None], other=0.0)
+                kt = tl.trans(keys)
+                for dr in tl.static_range(R_TILE):
+                    rr = r0 + dr
+                    if rr < rows:
+                        owned_r = tl.load(owned_ptr + rr)
+                        q_r = tl.load(q_ptr + rr * (H * D) + h[:, None] * D + d[None, :]).to(tl.bfloat16)
+                        wt_r = tl.load(wt_ptr + rr * H + h)
+                        prod = tl.maximum(tl.dot(q_r, kt), 0.0)
+                        logit = tl.sum(wt_r[:, None] * prod, axis=0)
+                        logit = tl.where(w < owned_r, logit, float("-inf"))
+                        tl.store(out_ptr + rr * out_stride + w, logit, mask=wm)
+
+
 def index_scores_fused(q, x, weights_proj, key_rows, owned, *, width, scale_a, scale_b,
                        block_w=None, bases=None):
     """The masked indexer logits [rows, width] FP32 from the BF16 or FP32
@@ -570,8 +628,6 @@ def index_scores_prefill_fused(q, x, weights_proj, key_rows, owned, *, width, sc
     """Fused prefill indexer logits [rows, width] FP32 for rows > 64 (single
     request row key segment). Exact BF16xBF16->FP32 products (cuBLAS FP32
     weights_proj GEMM + register-fused ReLU/head-sum/causal-mask)."""
-    if block_w is None:
-        block_w = 64 if int(width) > 8192 else 128
     if q.dim() != 3 or q.dtype not in (torch.float32, torch.bfloat16) or not q.is_contiguous():
         return None
     rows, H, D = (int(v) for v in q.shape)
@@ -586,10 +642,17 @@ def index_scores_prefill_fused(q, x, weights_proj, key_rows, owned, *, width, sc
         wt = wt.contiguous()
     out = torch.empty((rows, width), dtype=torch.float32, device=q.device)
     if width:
-        chunk_w = block_w * steps
-        _index_scores_prefill_kernel[(rows, triton.cdiv(width, chunk_w))](
-            q, wt, key_rows, owned.reshape(-1), out, width, width,
-            H=H, D=D, BLOCK_W=block_w, STEPS=steps, num_warps=4)
+        if block_w is None and rows >= 64 and width >= 512:
+            r_tile, mr_bw, mr_steps = 8, 64, 4
+            _index_scores_prefill_mr_kernel[(triton.cdiv(rows, r_tile), triton.cdiv(width, mr_bw * mr_steps))](
+                q, wt, key_rows, owned.reshape(-1), out, rows, width, width,
+                R_TILE=r_tile, H=H, D=D, BLOCK_W=mr_bw, STEPS=mr_steps, num_warps=4)
+        else:
+            eff_bw = (64 if int(width) > 8192 else 128) if block_w is None else block_w
+            chunk_w = eff_bw * steps
+            _index_scores_prefill_kernel[(rows, triton.cdiv(width, chunk_w))](
+                q, wt, key_rows, owned.reshape(-1), out, width, width,
+                H=H, D=D, BLOCK_W=eff_bw, STEPS=steps, num_warps=4)
     return out
 
 
@@ -2675,3 +2738,58 @@ def dual_moe_tc_linear(x, w_shared_gu, w_router):
     out_b = torch.empty((rows, n_b), dtype=torch.float32, device=x.device)
     launcher(x, w_shared_gu, w_router, out_a, out_b, scratch=scratch, flags=flags)
     return out_a, out_b
+
+
+@triton.jit
+def _dfly_record_capture_kernel(
+    sel_ptr, cnt_ptr, base_ptr, cap_ptr,
+    out_loc_ptr, out_cnt_ptr,
+    sel_sr, out_sr,
+    WORLD, RANK, WIDTH: tl.constexpr, IS_GLOBAL: tl.constexpr,
+):
+    """Fused DFly2 verify-selection compaction (global-to-local or physical-to-local)
+    writing tightly packed rank-owned within-row offsets and counts in one launch."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, WIDTH)
+    cnt = tl.load(cnt_ptr + row).to(tl.int32)
+    base = tl.load(base_ptr + row).to(tl.int64)
+    cap = tl.load(cap_ptr + row).to(tl.int64)
+    s = tl.load(sel_ptr + row * sel_sr + cols).to(tl.int32)
+    in_cnt = (cols < cnt) & (s >= 0)
+    if IS_GLOBAL:
+        pos = tl.where(in_cnt, s.to(tl.int64) - base, -1)
+        pos_nn = tl.maximum(pos, 0)
+        loc = pos_nn // WORLD
+        rem = pos_nn - loc * WORLD
+        valid = (pos >= 0) & (rem == RANK) & (loc < cap)
+    else:
+        loc = tl.where(in_cnt, s.to(tl.int64) - base, -1)
+        valid = (loc >= 0) & (loc < cap)
+    dst = tl.cumsum(valid.to(tl.int32), axis=0) - 1
+    out_cnt = tl.sum(valid.to(tl.int32), axis=0)
+    tl.store(out_loc_ptr + row * out_sr + cols, tl.full((WIDTH,), -1, dtype=tl.int32))
+    tl.debug_barrier()
+    tl.store(out_loc_ptr + row * out_sr + dst.to(tl.int64), loc.to(tl.int32), mask=valid)
+    tl.store(out_cnt_ptr + row, out_cnt)
+
+
+def dfly_record_capture(selected, counts, base, caps, out_loc, out_cnt, *, world, rank, is_global):
+    """Compact verify selections directly into `(out_loc, out_cnt)` in one Triton launch.
+    Returns True if handled on CUDA, False when the caller should fall back to torch."""
+    if (not selected.is_cuda or selected.dim() != 2 or out_loc.dim() != 2
+            or selected.dtype != torch.int32 or out_loc.dtype != torch.int32
+            or out_cnt.dtype != torch.int32
+            or selected.stride(1) != 1 or out_loc.stride(1) != 1):
+        return False
+    rows, width = (int(v) for v in selected.shape)
+    if (rows < 1 or width < 1 or (width & (width - 1)) != 0 or width > 4096
+            or tuple(out_loc.shape) != (rows, width) or int(out_cnt.numel()) != rows):
+        return False
+    _dfly_record_capture_kernel[(rows,)](
+        selected, counts.reshape(-1), base.reshape(-1), caps.reshape(-1),
+        out_loc, out_cnt.reshape(-1),
+        selected.stride(0), out_loc.stride(0),
+        int(world), int(rank), WIDTH=width, IS_GLOBAL=bool(is_global and int(world) > 1),
+        num_warps=4,
+    )
+    return True

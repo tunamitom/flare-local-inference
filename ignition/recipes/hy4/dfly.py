@@ -58,6 +58,25 @@ class DflyMtpFusion:
     eps: float
 
     def forward(self, embeds, target_hidden):
+        if (embeds.is_cuda and embeds.dtype == torch.bfloat16 and embeds.ndim == 2
+                and target_hidden.shape == embeds.shape):
+            h = int(embeds.shape[-1])
+            merged = torch.empty((int(embeds.shape[0]), 2 * h),
+                                 dtype=embeds.dtype, device=embeds.device)
+            rms_norm(embeds, self.enorm, self.eps, out=merged[:, :h])
+            rms_norm(target_hidden, self.hnorm, self.eps, out=merged[:, h:])
+            fused = None
+            if 1 <= int(merged.shape[0]) <= 8:
+                from .runtime import SWITCHES
+
+                if SWITCHES.get("tc_gemv") == "on":
+                    from .fused_ops import tc_gemv_linear
+
+                    sk = 8 if int(merged.shape[0]) <= 2 else 1
+                    fused = tc_gemv_linear(merged, self.eh_proj, split_k=sk)
+            if fused is None:
+                fused = merged @ self.eh_proj.T
+            return embeds + self.gate * fused
         left = rms_norm(embeds, self.enorm, self.eps)
         right = rms_norm(target_hidden, self.hnorm, self.eps)
         fused = torch.cat((left, right), dim=-1) @ self.eh_proj.T
@@ -77,17 +96,44 @@ class DflyHiddenCorrection:
     gate_up_proj: torch.Tensor | None = None
 
     def forward(self, hidden, previous_embeds, *, collectives=None):
-        left = rms_norm(hidden, self.hidden_norm, self.eps)
-        right = rms_norm(previous_embeds, self.embed_norm, self.eps)
-        merged = torch.cat((left, right), dim=-1)
+        use_tc = False
+        if (hidden.is_cuda and hidden.dtype == torch.bfloat16 and hidden.ndim == 2
+                and previous_embeds.shape == hidden.shape):
+            h = int(hidden.shape[-1])
+            merged = torch.empty((int(hidden.shape[0]), 2 * h),
+                                 dtype=hidden.dtype, device=hidden.device)
+            rms_norm(hidden, self.hidden_norm, self.eps, out=merged[:, :h])
+            rms_norm(previous_embeds, self.embed_norm, self.eps, out=merged[:, h:])
+            if 1 <= int(merged.shape[0]) <= 8:
+                from .runtime import SWITCHES
+
+                use_tc = SWITCHES.get("tc_gemv") == "on"
+        else:
+            left = rms_norm(hidden, self.hidden_norm, self.eps)
+            right = rms_norm(previous_embeds, self.embed_norm, self.eps)
+            merged = torch.cat((left, right), dim=-1)
         if self.gate_up_proj is not None:
             inter = int(self.gate_proj.shape[0])
-            gate_up = merged @ self.gate_up_proj.T
+            gate_up = None
+            if use_tc:
+                from .fused_ops import tc_gemv_linear
+
+                sk = 4 if int(merged.shape[0]) <= 2 else 1
+                gate_up = tc_gemv_linear(merged, self.gate_up_proj, split_k=sk)
+            if gate_up is None:
+                gate_up = merged @ self.gate_up_proj.T
             gate, up = gate_up[..., :inter], gate_up[..., inter:]
         else:
             gate = merged @ self.gate_proj.T
             up = merged @ self.up_proj.T
-        delta = (F.silu(gate) * up) @ self.down_proj.T
+        act = F.silu(gate) * up
+        delta = None
+        if use_tc:
+            from .fused_ops import tc_gemv_linear
+
+            delta = tc_gemv_linear(act, self.down_proj, split_k=1)
+        if delta is None:
+            delta = act @ self.down_proj.T
         if collectives is not None:
             delta = collectives.all_reduce(delta)
         return hidden + delta
@@ -307,6 +353,13 @@ class DflyState:
         if n > self.max_verify_rows:
             raise RuntimeError(
                 f"DFly2 capture holds {self.max_verify_rows} rows, got {n}")
+        if selected.is_cuda:
+            from .fused_ops import dfly_record_capture
+
+            if dfly_record_capture(selected, counts, base, caps,
+                                   self.cap_local[plane, :n], self.cap_count[plane, :n],
+                                   world=world, rank=rank, is_global=is_global):
+                return
         if is_global and world > 1:
             loc, cnt = _compact_global_to_local(selected, counts, base, caps,
                                                 world=world, rank=rank)

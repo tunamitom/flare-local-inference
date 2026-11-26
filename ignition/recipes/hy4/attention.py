@@ -372,7 +372,7 @@ class Hy4LayerAttention:
             w8 is None and x.is_cuda and x.dtype == torch.bfloat16
             and isinstance(packed.packed, torch.Tensor)
             and packed.packed.dtype == torch.bfloat16
-            and _tc_mode == "on" and in_decode_scope(x, max_rows=8)
+            and _tc_mode == "on" and in_decode_scope(x, max_rows=12)
         )
         use_bf16_pack = (
             not use_tc_pack and w8 is None and x.is_cuda and x.dtype == torch.bfloat16
@@ -1354,7 +1354,7 @@ class Hy4LayerAttention:
             if in_decode_scope(flat, max_rows=8):
                 from .fused_ops import tc_gemv_linear
 
-                out = tc_gemv_linear(flat, o_proj, split_k=1)
+                out = tc_gemv_linear(flat, o_proj, split_k=2 if int(flat.shape[0]) >= 6 else 1)
                 if out is not None:
                     return out
         return flat @ o_proj.T
@@ -1409,7 +1409,7 @@ class Hy4LayerAttention:
             if in_decode_scope(flat, max_rows=8):
                 from .fused_ops import tc_gemv_linear
 
-                out = tc_gemv_linear(flat, o_proj, split_k=1)
+                out = tc_gemv_linear(flat, o_proj, split_k=2 if int(flat.shape[0]) >= 6 else 1)
                 if out is not None:
                     return out
         return flat @ o_proj.T
@@ -1424,7 +1424,7 @@ def _fused_norm_rope():
     return SWITCHES.get("host_trim") == "on" and SWITCHES.get("fused_rope") == "on"
 
 
-def rms_norm(x, weight, eps):
+def rms_norm(x, weight, eps, *, out=None):
     """`HYV4RMSNorm`: FP32 statistics, one output rounding."""
     if x.is_cuda:
         from .runtime import SWITCHES
@@ -1432,10 +1432,13 @@ def rms_norm(x, weight, eps):
         if SWITCHES.get("host_trim") == "on":
             from . import fused_ops
 
-            return fused_ops.rms_norm(x, weight, eps)
+            return fused_ops.rms_norm(x, weight, eps, out=out)
     xf = x.float()
-    out = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps)
-    return (weight.float() * out).to(x.dtype)
+    res = (weight.float() * (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + eps))).to(x.dtype)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
 
 
 def layer_norm(x, weight, bias, eps):

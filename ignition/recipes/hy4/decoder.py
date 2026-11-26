@@ -944,6 +944,15 @@ class Hy4Decoder:
 
             if in_decode_scope(x):
                 x2 = x.reshape(-1, x.shape[-1]).to(torch.bfloat16)
+                if x2.is_cuda and int(x2.shape[0]) <= 2:
+                    from .runtime import SWITCHES
+
+                    if SWITCHES.get("tc_gemv") == "on":
+                        from .fused_ops import tc_gemv_linear
+
+                        out = tc_gemv_linear(x2, head16, split_k=1, output_dtype="float32")
+                        if out is not None:
+                            return out
                 return torch.mm(x2, head16.T, out_dtype=torch.float32)
         return x.float() @ self.weights.head.T
 

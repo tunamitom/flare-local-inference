@@ -1434,15 +1434,18 @@ class CeExchange:
             if partner is None:
                 raise RuntimeError("the scores relay needs two islands")
             self._send_block(self._cross_stream, partner, own, (me,), "scores", ("s-x", partner))
-            for dest in self.local:
-                self._send_block(self._local_stream, dest, own, (me,), "scores", ("s-own", dest))
-            # Forward the partner's offer inside the switch once it has arrived.
+            # Await the partner block before intra-switch fan-out so cross-island
+            # and local copies do not contend on this GPU's single PCIe egress link,
+            # then send own + partner together with one coalesced signal per peer.
             with torch.cuda.stream(self._local_stream):
                 self._await("scores", partner, relay=True)
-            forward = ((offset(partner), self.ptrs[me] + offset(partner), nbytes),)
+            both = (
+                (offset(me), source.data_ptr(), nbytes),
+                (offset(partner), self.ptrs[me] + offset(partner), nbytes),
+            )
             for dest in self.local:
-                self._send_block(self._local_stream, dest, forward, (partner,), "scores",
-                                 ("s-fwd", dest))
+                self._send_block(self._local_stream, dest, both, (me, partner), "scores",
+                                 ("s-both", dest))
         slots = self._memory[offset(0):offset(0) + self.world * self.score_slot]
         received = slots.view(self.world, self.score_slot)[:, :nbytes] \
             .view(torch.float32).view(self.world, rows, width)
@@ -1504,14 +1507,15 @@ class CeExchange:
             if partner is None:
                 raise RuntimeError("the gather relay needs two islands")
             self._send_block(self._cross_stream, partner, own, (me,), "gather", ("g-x", partner))
-            for dest in self.local:
-                self._send_block(self._local_stream, dest, own, (me,), "gather", ("g-own", dest))
             with torch.cuda.stream(self._local_stream):
                 self._await("gather", partner, relay=True)
-            forward = ((offset(partner), self.ptrs[me] + offset(partner), nbytes),)
+            both = (
+                (offset(me), mine.data_ptr(), nbytes),
+                (offset(partner), self.ptrs[me] + offset(partner), nbytes),
+            )
             for dest in self.local:
-                self._send_block(self._local_stream, dest, forward, (partner,), "gather",
-                                 ("g-fwd", dest))
+                self._send_block(self._local_stream, dest, both, (me, partner), "gather",
+                                 ("g-both", dest))
         out = torch.empty((self.world * hpr, rows, width), dtype=torch.bfloat16,
                           device=self.device)
         self._await_all("gather", (*self.cross, *self.local))
@@ -1556,15 +1560,18 @@ class CeExchange:
             if partner is None:
                 raise RuntimeError("the gather relay needs two islands")
             self._send_block(self._cross_stream, partner, own, (me,), "gather", ("g-x", partner))
-            for dest in self.local:
-                self._send_block(self._local_stream, dest, own, (me,), "gather", ("g-own", dest))
-            # Forward the partner's block inside the switch once it has arrived.
+            # Await the partner block before intra-switch fan-out so cross-island
+            # and local copies do not contend on this GPU's single PCIe egress link,
+            # then send own + partner together with one coalesced signal per peer.
             with torch.cuda.stream(self._local_stream):
                 self._await("gather", partner, relay=True)
-            forward = ((offset(partner), self.ptrs[me] + offset(partner), nbytes),)
+            both = (
+                (offset(me), source.data_ptr(), nbytes),
+                (offset(partner), self.ptrs[me] + offset(partner), nbytes),
+            )
             for dest in self.local:
-                self._send_block(self._local_stream, dest, forward, (partner,), "gather",
-                                 ("g-fwd", dest))
+                self._send_block(self._local_stream, dest, both, (me, partner), "gather",
+                                 ("g-both", dest))
         slots = self._memory[offset(0):offset(0) + self.world * self.gather_slot] \
             .view(self.world, self.gather_slot)
         slots[me, :nbytes].view(torch.bfloat16).view(rows, hpr, width).copy_(source)
@@ -2039,11 +2046,13 @@ class PcieDcpTransport:
         call = dict(partial_output=partial, partial_lse=lse, out=out,
                     lse_base=lse_base, partials_sink_folded=False)
         # RO=1 DCP8 tuned LSE launch geometry (0-ULP bit-exact):
-        # 128x8 wins at tiny M <= 4 / M == 8; 256x32..64 saves -0.36 to -0.94 ms at M >= 32.
+        # 128x8 wins at M <= 4; 128x16 wins at M == 8; 256x32..64 at M >= 10.
         if self.world_size == 8 and int(width) == 512:
             r_int = int(rows)
-            if r_int <= 4 or r_int == 8:
+            if r_int <= 4:
                 call.update(threads=128, block_limit=8)
+            elif r_int == 8:
+                call.update(threads=128, block_limit=16)
             elif r_int in (10, 12, 16, 48):
                 call.update(threads=256, block_limit=32)
             elif r_int >= 32:

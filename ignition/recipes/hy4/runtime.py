@@ -77,9 +77,11 @@ ALLOWED = {
     # consult18 P9 (round 8): prefill absorb_queries writes the absorbed GEMM
     # straight into the [rows, heads, kv_lora + rope] query (no cat; exact)
     "absorb_out": ("cat", "direct"),
-    # consult18 P9 (numerics class): prefill-row MoE router logits by cuBLAS
-    # BF16-in / FP32-out tensor cores instead of the FP32 SIMT GEMM
-    "router_mm": ("f32", "bf16"),
+    # Router logits precision: "f32" uses FP32 GEMM everywhere; "prefill_bf16"
+    # uses cuBLAS BF16-in / FP32-out tensor cores on prefill rows (> 32) while
+    # decode rows stay on the exact FP32 / DualBf16TCGemv path; "bf16" uses the
+    # BF16-in / FP32-out cuBLAS path on both prefill and decode.
+    "router_mm": ("f32", "bf16", "prefill_bf16"),
     # consult18 P9: iHC post_pre chunk kernel with 8 rows per program at >= 512
     # rows (the chunk's fn vectors loaded once per 8 rows; bit-identical)
     "ihc_rows": ("1", "8"),

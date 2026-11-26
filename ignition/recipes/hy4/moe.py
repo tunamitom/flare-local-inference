@@ -80,11 +80,30 @@ class DenseMlpWeights:
     gate_up_proj: torch.Tensor | None = None  # optional packed [2 * inter_local, hidden]
 
     def forward(self, x):
+        use_tc = False
+        if x.is_cuda and x.dtype == torch.bfloat16 and x.ndim == 2 and 1 <= int(x.shape[0]) <= 8:
+            from .runtime import SWITCHES
+            from .w8 import in_decode_scope
+
+            use_tc = SWITCHES.get("tc_gemv") == "on" and in_decode_scope(x, max_rows=8)
         if self.gate_up_proj is not None:
             inter = int(self.gate_proj.shape[0])
-            gu = x @ self.gate_up_proj.T
+            gu = None
+            if use_tc:
+                from .fused_ops import tc_gemv_linear
+
+                gu = tc_gemv_linear(x, self.gate_up_proj, split_k=1)
+            if gu is None:
+                gu = x @ self.gate_up_proj.T
             gate, up = gu[..., :inter], gu[..., inter:]
-            return (torch.nn.functional.silu(gate) * up) @ self.down_proj.T
+            act = torch.nn.functional.silu(gate) * up
+            if use_tc:
+                from .fused_ops import tc_gemv_linear
+
+                out = tc_gemv_linear(act, self.down_proj, split_k=1)
+                if out is not None:
+                    return out
+            return act @ self.down_proj.T
         return (torch.nn.functional.silu(x @ self.gate_proj.T) * (x @ self.up_proj.T)) @ self.down_proj.T
 
 
@@ -913,8 +932,20 @@ class MoEBlock:
             # silu and the product in one launch (bitwise the unfused chain)
             from .fused_ops import swiglu_f32
 
-            return swiglu_f32(shared_gate, shared_up) @ self.shared.down_proj.T
-        return (torch.nn.functional.silu(shared_gate) * shared_up) @ self.shared.down_proj.T
+            act = swiglu_f32(shared_gate, shared_up)
+        else:
+            act = torch.nn.functional.silu(shared_gate) * shared_up
+        if act.is_cuda and act.dtype == torch.bfloat16 and act.ndim == 2 and int(act.shape[0]) == 1:
+            from .runtime import SWITCHES
+            from .w8 import in_decode_scope
+
+            if SWITCHES.get("tc_gemv") == "on" and in_decode_scope(act, max_rows=1):
+                from .fused_ops import tc_gemv_linear
+
+                out = tc_gemv_linear(act, self.shared.down_proj, split_k=1)
+                if out is not None:
+                    return out
+        return act @ self.shared.down_proj.T
 
     def _routed_forward(self, x, topk_indices, topk_weights):
         if self.device.type == "cuda" and self._prepared is not None:
@@ -1033,12 +1064,9 @@ class MoEBlock:
                     if x.is_cuda and x.dtype == torch.bfloat16 and x.ndim == 2:
                         from .runtime import SWITCHES
 
-                        if SWITCHES.get("router_mm") == "bf16":
-                            # consult18 P9 (numerics class): tensor-core router logits,
-                            # BF16 checkpoint values in, FP32 accumulate and out —
-                            # the FP32 router's products, summation order aside
-                            # (1,024-row chunks: 124 -> 16 us; 2 of 630,784 real
-                            # routing decisions differ).
+                        if SWITCHES.get("router_mm") in ("bf16", "prefill_bf16"):
+                            # Prefill tensor-core router logits: native BF16 checkpoint
+                            # weights with BF16 inputs, FP32 accumulation, and FP32 output.
                             logits = torch.mm(x, packed.rows("router").T, out_dtype=torch.float32)
                     if logits is None:
                         logits = x.float() @ self._router_f32_t(packed)

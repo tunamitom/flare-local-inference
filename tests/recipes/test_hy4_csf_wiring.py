@@ -271,3 +271,24 @@ def test_decode_ops_auto_occupancy_switches_at_six_rows(boundary, monkeypatch):
                        "B12X_W4A16_SMALL_M_SPLITK=1,B12X_W4A16_SMALL_M_OCCUPANCY=1")
     _wire(_layers(csf=True, count=1))
     assert seen[1] == "1" and seen[4] == "1" and seen[16] == "1"
+
+
+def test_router_mm_prefill_bf16_switch_is_allowed():
+    """`prefill_bf16` is a valid router_mm setting keeping decode on exact FP32/dual-TC."""
+    from ignition.recipes.hy4 import runtime
+
+    assert "prefill_bf16" in runtime.ALLOWED["router_mm"]
+
+
+def test_rms_norm_out_parameter_matches_unfused():
+    """`attention.rms_norm(..., out=...)` writes into a strided output view bit-identically."""
+    from ignition.recipes.hy4.attention import rms_norm
+
+    x = torch.randn(3, 16, dtype=torch.bfloat16)
+    w = torch.randn(16, dtype=torch.bfloat16)
+    ref = rms_norm(x, w, 1e-5)
+    buf = torch.zeros(3, 32, dtype=torch.bfloat16)
+    got = rms_norm(x, w, 1e-5, out=buf[:, :16])
+    assert got is buf[:, :16] or torch.equal(got, ref)
+    assert torch.equal(buf[:, :16], ref)
+    assert torch.equal(buf[:, 16:], torch.zeros(3, 16, dtype=torch.bfloat16))
