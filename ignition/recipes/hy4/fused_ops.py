@@ -2628,6 +2628,7 @@ def dfly_build_sparse_indices(hist_local_plane, hist_count_plane, row_ids, ancho
 # flags reset to zero inside each split-K launch before returning).
 # --------------------------------------------------------------------------
 _TC_GEMV_SCRATCH: dict = {}
+_TC_GEMV_RETAINED: list = []
 _TC_GEMV_COMPILED: dict = {}
 
 
@@ -2638,9 +2639,14 @@ def _tc_gemv_workspace(device, *, need_scratch, need_flags):
         return entry
     if torch.cuda.is_current_stream_capturing():
         return None
-    # Pre-size generously on first eager call so later bucket captures never reallocate.
-    sc_n = max(int(need_scratch), 64 * 12 * 4 * 128)
-    fl_n = max(int(need_flags), 64)
+    # Pre-size generously on first eager call so later decode, DFly2, and verify
+    # captures (up to N <= 16384 flags, N <= 8192 split_k <= 12 M <= 32 scratch)
+    # share one workspace without reallocating. Retain any superseded tensors so
+    # earlier captured CUDA graphs never reference freed storage.
+    if entry is not None:
+        _TC_GEMV_RETAINED.append(entry)
+    sc_n = max(int(need_scratch), 512 * 12 * 4 * 128)
+    fl_n = max(int(need_flags), 1024)
     entry = (
         torch.empty((sc_n,), dtype=torch.float32, device=key),
         torch.zeros((fl_n,), dtype=torch.uint32, device=key),
@@ -2670,10 +2676,10 @@ def tc_gemv_linear(x, weight, *, split_k=1, output_dtype="bfloat16"):
         if torch.cuda.is_current_stream_capturing():
             return None
         try:
-            from flashinfer.experimental.b12x.gemm.bf16_gemv._tensor_core import compile_tc_projection
+            from b12x.gemm.bf16_gemv._tensor_core import compile_tc_projection
         except Exception:
             try:
-                from b12x.gemm.bf16_gemv._tensor_core import compile_tc_projection
+                from flashinfer.experimental.b12x.gemm.bf16_gemv._tensor_core import compile_tc_projection
             except Exception:
                 return None
         launcher = compile_tc_projection(ordinal, max_rows, sk, N, K, output_dtype)
@@ -2720,10 +2726,10 @@ def dual_moe_tc_linear(x, w_shared_gu, w_router):
         if torch.cuda.is_current_stream_capturing():
             return None
         try:
-            from flashinfer.experimental.b12x.gemm.bf16_gemv._dual_tc import compile_dual_tc_projection
+            from b12x.gemm.bf16_gemv._dual_tc import compile_dual_tc_projection
         except Exception:
             try:
-                from b12x.gemm.bf16_gemv._dual_tc import compile_dual_tc_projection
+                from flashinfer.experimental.b12x.gemm.bf16_gemv._dual_tc import compile_dual_tc_projection
             except Exception:
                 return None
         launcher = compile_dual_tc_projection(ordinal, max_rows, sk, n_a, n_b, K)
@@ -2786,8 +2792,12 @@ def dfly_record_capture(selected, counts, base, caps, out_loc, out_cnt, *, world
             or tuple(out_loc.shape) != (rows, width) or int(out_cnt.numel()) != rows):
         return False
     _dfly_record_capture_kernel[(rows,)](
-        selected, counts.reshape(-1), base.reshape(-1), caps.reshape(-1),
-        out_loc, out_cnt.reshape(-1),
+        selected,
+        counts.reshape(-1).contiguous(),
+        base.reshape(-1).contiguous(),
+        caps.reshape(-1).contiguous(),
+        out_loc,
+        out_cnt.reshape(-1),
         selected.stride(0), out_loc.stride(0),
         int(world), int(rank), WIDTH=width, IS_GLOBAL=bool(is_global and int(world) > 1),
         num_warps=4,

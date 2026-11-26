@@ -292,3 +292,30 @@ def test_rms_norm_out_parameter_matches_unfused():
     assert got is buf[:, :16] or torch.equal(got, ref)
     assert torch.equal(buf[:, :16], ref)
     assert torch.equal(buf[:, 16:], torch.zeros(3, 16, dtype=torch.bfloat16))
+
+
+def test_tc_gemv_workspace_presizes_and_retains_superseded_buffers():
+    """`_tc_gemv_workspace` covers DFly2/verify split-K flags up front and retains resized buffers."""
+    from ignition.recipes.hy4 import fused_ops
+
+    dev = torch.device("cpu")
+    orig_scratch = fused_ops._TC_GEMV_SCRATCH.pop(dev, None)
+    orig_ret_len = len(fused_ops._TC_GEMV_RETAINED)
+    try:
+        first = fused_ops._tc_gemv_workspace(dev, need_scratch=30720, need_flags=40)
+        assert first is not None
+        assert first[0].numel() >= 512 * 12 * 4 * 128
+        assert first[1].numel() >= 1024
+        # DFly2 eh_proj (384 flags) and verify o_proj (384 flags) reuse the same tensors.
+        second = fused_ops._tc_gemv_workspace(dev, need_scratch=393216, need_flags=384)
+        assert second is first
+        # Even if a larger call ever triggers growth, the superseded pair stays retained.
+        grown = fused_ops._tc_gemv_workspace(dev, need_scratch=first[0].numel(), need_flags=2048)
+        assert grown is not first and grown[1].numel() >= 2048
+        assert first in fused_ops._TC_GEMV_RETAINED[orig_ret_len:]
+    finally:
+        if orig_scratch is not None:
+            fused_ops._TC_GEMV_SCRATCH[dev] = orig_scratch
+        else:
+            fused_ops._TC_GEMV_SCRATCH.pop(dev, None)
+        del fused_ops._TC_GEMV_RETAINED[orig_ret_len:]
