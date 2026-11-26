@@ -141,6 +141,9 @@ ALLOWED = {
     "prefill_short_kv": ("off", "on"),
     "prefill_index_fuse": ("off", "on"),
     "fast_topk": ("off", "on"),
+    "absorb_rope_fuse": ("off", "on"),
+    "dual_moe_tc": ("off", "on"),
+    "tc_gemv": ("off", "wk_only", "on"),
 }
 DEFAULTS = {"index_scores": "fp32",
             "ihc": os.environ.get("HY4_IHC") or "default",
@@ -189,7 +192,10 @@ DEFAULTS = {"index_scores": "fp32",
             "sink_expand_fuse": os.environ.get("HY4_SINK_EXPAND_FUSE") or "on",
             "prefill_short_kv": os.environ.get("HY4_PREFILL_SHORT_KV") or "on",
             "prefill_index_fuse": os.environ.get("HY4_PREFILL_INDEX_FUSE") or "on",
-            "fast_topk": os.environ.get("HY4_FAST_TOPK") or "on"}
+            "fast_topk": os.environ.get("HY4_FAST_TOPK") or "on",
+            "absorb_rope_fuse": os.environ.get("HY4_ABSORB_ROPE_FUSE") or "on",
+            "dual_moe_tc": os.environ.get("HY4_DUAL_MOE_TC") or "on",
+            "tc_gemv": os.environ.get("HY4_TC_GEMV") or "on"}
 for _key, _value in DEFAULTS.items():
     if _value not in ALLOWED[_key]:
         raise ValueError(f"runtime default {_key}={_value!r} must be one of {ALLOWED[_key]}")

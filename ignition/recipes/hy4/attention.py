@@ -367,18 +367,29 @@ class Hy4LayerAttention:
         if w8 is None and isinstance(packed.packed, Int8Weight):
             w8 = packed.packed
         _bp_mode = SWITCHES_get("bf16_pack_fuse")
-        use_bf16_pack = (
+        _tc_mode = SWITCHES_get("tc_gemv")
+        use_tc_pack = (
             w8 is None and x.is_cuda and x.dtype == torch.bfloat16
+            and isinstance(packed.packed, torch.Tensor)
+            and packed.packed.dtype == torch.bfloat16
+            and _tc_mode == "on" and in_decode_scope(x, max_rows=8)
+        )
+        use_bf16_pack = (
+            not use_tc_pack and w8 is None and x.is_cuda and x.dtype == torch.bfloat16
             and isinstance(packed.packed, torch.Tensor)
             and packed.packed.dtype == torch.bfloat16
             and (_bp_mode == "on" or (_bp_mode == "decode" and in_decode_scope(x, max_rows=32)))
         )
-        if w8 is not None or use_bf16_pack:
-            # One GEMM over every packed row (INT8 when w8 is active, exact
-            # BF16 when bf16_pack_fuse is on), then split into row-strided views.
-            full = (w8.linear(x) if w8 is not None
-                    else torch.mm(x.reshape(-1, x.shape[-1]), packed.packed.T))
+        full = None
+        if w8 is not None:
+            full = w8.linear(x)
+        elif use_tc_pack:
+            from .fused_ops import tc_gemv_linear
 
+            full = tc_gemv_linear(x.reshape(-1, x.shape[-1]), packed.packed, split_k=1)
+        elif use_bf16_pack:
+            full = torch.mm(x.reshape(-1, x.shape[-1]), packed.packed.T)
+        if full is not None:
             views = x.is_cuda and diet("diet2")
 
             def cols(name):
@@ -399,7 +410,14 @@ class Hy4LayerAttention:
             kv_raw = x @ packed.rows("kv_a_proj").T
             gate_raw = x @ packed.rows("linear_gate").T.to(x.dtype)
         q_resid = rms_norm(q_a_raw, w.q_a_norm, self.config.text["rms_norm_eps"])
-        q = (q_resid @ w.q_b_proj.T).view(-1, self.heads, self.qk_nope + self.qk_rope)
+        q_flat = None
+        if _tc_mode == "on" and x.is_cuda and in_decode_scope(q_resid, max_rows=16):
+            from .fused_ops import tc_gemv_linear
+
+            q_flat = tc_gemv_linear(q_resid, w.q_b_proj, split_k=1)
+        if q_flat is None:
+            q_flat = q_resid @ w.q_b_proj.T
+        q = q_flat.view(-1, self.heads, self.qk_nope + self.qk_rope)
         glue = x.is_cuda and diet("diet_glue") and _fused_norm_rope()
         q_out = None
         if absorb and x.is_cuda and diet("diet_absorb") and _fused_norm_rope():
@@ -474,6 +492,16 @@ class Hy4LayerAttention:
         lora = int(wuk.shape[-1])
         out = torch.empty((rows, heads, lora + self.qk_rope), dtype=q_unroped.dtype,
                           device=q_unroped.device)
+        if (q_unroped.is_cuda and 1 <= rows <= 32
+                and SWITCHES_get("absorb_rope_fuse") == "on"):
+            from .absorb_pack_triton import absorb_rope_fused
+
+            fused_q = absorb_rope_fused(
+                q_unroped, wuk, positions,
+                qk_nope=self.qk_nope, lora=lora,
+                rope_dim=self.qk_rope, theta=self.rope_theta, out=out)
+            if fused_q is not None:
+                return fused_q
         if q_unroped.is_cuda and rows > 1:
             absorbed = self._bmm_rhi(q_unroped[..., :self.qk_nope], wuk)
             if q_unroped.is_contiguous():
@@ -769,7 +797,16 @@ class Hy4LayerAttention:
             else:
                 packed = self.weights.packed_input
                 wk = iw.wk if packed is None else packed.rows("indexer_wk")
-                k_raw = x @ wk.T
+                k_raw = None
+                if x.is_cuda and SWITCHES_get("tc_gemv") in ("on", "wk_only"):
+                    from .w8 import in_decode_scope
+
+                    if in_decode_scope(x, max_rows=2):
+                        from .fused_ops import tc_gemv_linear
+
+                        k_raw = tc_gemv_linear(x, wk, split_k=12)
+                if k_raw is None:
+                    k_raw = x @ wk.T
         if k_raw.is_cuda and diet("diet3") and _fused_norm_rope():
             # round 15: .float(), the LayerNorm (ATen's own mean / Welford trees)
             # and the rope in one launch for the decode family's few rows
@@ -812,10 +849,12 @@ class Hy4LayerAttention:
         if (scores.is_cuda and scores.dtype == torch.float32 and scores.shape[-1] > topk
                 and topk == 2048 and SWITCHES_get("fast_topk") == "on"):
             from b12x.attention.dsa_indexer.tiled_topk import run_row_topk
+            from .fused_ops import sort_topk_2048
 
             lengths = visible.to(torch.int32).clamp_max(int(scores.shape[-1])).contiguous()
-            _, indices = run_row_topk(
-                row_logits=scores.contiguous(), lengths=lengths, topk=topk, write_values=False)
+            vals, idxs = run_row_topk(
+                row_logits=scores.contiguous(), lengths=lengths, topk=topk)
+            _, indices = sort_topk_2048(vals, idxs, map_global=False)
         else:
             indices = scores.topk(topk, dim=-1).indices.to(torch.int32)
         cell.write_selection(indices, visible, slot_base)
@@ -866,11 +905,11 @@ class Hy4LayerAttention:
         scores = self.index_scores(x, q_resid, positions, visible, key_table, slot_base,
                                   world=world, rank=rank)
         rows, width = scores.shape
-        if (not sorted and scores.is_cuda and scores.dtype == torch.float32
+        if (scores.is_cuda and scores.dtype == torch.float32
                 and width > topk and topk == 2048 and trim and diet("diet2")
                 and SWITCHES_get("fast_topk") == "on"):
             from b12x.attention.dsa_indexer.tiled_topk import run_row_topk
-            from .fused_ops import candidate_pick
+            from .fused_ops import candidate_pick, sort_topk_2048
 
             def _owned_of():
                 return torch.div((visible.long() - rank).clamp_min(0) + world - 1, world,
@@ -880,6 +919,8 @@ class Hy4LayerAttention:
             lengths = owned_t.to(torch.int32).clamp_max(width).contiguous()
             values, indices = run_row_topk(
                 row_logits=scores.contiguous(), lengths=lengths, topk=topk)
+            if sorted:
+                return sort_topk_2048(values, indices, world=world, rank=rank, map_global=True)
             return values, candidate_pick(values, indices, world=world, rank=rank)
         if width < topk:
             scores = torch.cat((scores, scores.new_full((rows, topk - width), float("-inf"))), dim=-1)
@@ -1306,6 +1347,16 @@ class Hy4LayerAttention:
 
             if in_decode_scope(flat):
                 o_proj = self.weights.w8_o_proj
+        if (isinstance(o_proj, torch.Tensor) and flat.is_cuda
+                and SWITCHES_get("tc_gemv") == "on" and 2 <= int(flat.shape[0]) <= 8):
+            from .w8 import in_decode_scope
+
+            if in_decode_scope(flat, max_rows=8):
+                from .fused_ops import tc_gemv_linear
+
+                out = tc_gemv_linear(flat, o_proj, split_k=1)
+                if out is not None:
+                    return out
         return flat @ o_proj.T
 
     def gate_and_project(self, attn_output, x, *, lse=None):
@@ -1351,6 +1402,16 @@ class Hy4LayerAttention:
             # [rows, heads, v] tensor counted rows x heads and sent T >= 3 to BF16)
             if in_decode_scope(flat):
                 o_proj = self.weights.w8_o_proj
+        if (isinstance(o_proj, torch.Tensor) and flat.is_cuda
+                and SWITCHES_get("tc_gemv") == "on" and 2 <= int(flat.shape[0]) <= 8):
+            from .w8 import in_decode_scope
+
+            if in_decode_scope(flat, max_rows=8):
+                from .fused_ops import tc_gemv_linear
+
+                out = tc_gemv_linear(flat, o_proj, split_k=1)
+                if out is not None:
+                    return out
         return flat @ o_proj.T
 
 

@@ -1515,9 +1515,9 @@ class Hy4Decoder:
                     _, u1 = mlp_packed.slices["shared_up"]
                     sh_w = getattr(layer.mlp, "shared", None)
                     sh_dn = sh_w.down_proj if sh_w is not None else None
-                    if int(y.shape[0]) <= 24 and r1 == g0:
-                        # router_gemv_bf16_f32 reads packed[r0:r1] directly, so
-                        # router + shared gate_up are one contiguous 9 MiB slice.
+                    if int(y.shape[0]) <= 32 and r1 == g0:
+                        # dual_moe_tc / router_gemv_bf16_f32 read packed[r0:r1] directly,
+                        # so router + shared gate_up are one contiguous 9 MiB slice.
                         _l2_prefetch_fork((mlp_packed.packed[r0:u1], sh_dn), y.shape[0])
                     else:
                         r_f32 = getattr(layer.mlp, "_router_f32_cache", None)
@@ -2325,11 +2325,10 @@ class Hy4Decoder:
                     and hasattr(self.collectives, "merge_topk_handback")
                     and self.collectives.fused_handback_ok()
                 )
-                use_unsorted_topk = bool(use_fused_sel and SWITCHES.get("fast_topk") == "on")
                 with TIMER.phase("attn.index_score"):
                     scores, candidates = attn.local_candidates(
                         y, q_resid, positions, visible, self.cache.key_table(owner), slot_base,
-                        world=world, rank=rank, sorted=not use_unsorted_topk)
+                        world=world, rank=rank, sorted=True)
                 PROBE.add("candidates", layer.index, scores, candidates)
                 if use_fused_sel and scores.is_cuda:
                     # consult18 P2: exchange + selection + the position->slot map
@@ -2348,7 +2347,7 @@ class Hy4Decoder:
                             # zero active rows' selections and captured graphs
                             # track extent updates in place.
                             local_capacity=self.cache.caps_for(token_rows),
-                            sorted_candidates=not use_unsorted_topk)
+                            sorted_candidates=True)
                     yield ("comm", "scores")
                     merged = None
                 else:

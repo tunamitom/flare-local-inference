@@ -228,3 +228,85 @@ def absorb_pack_rope_fused(q_rhi, absorbed_h, positions, *, qk_nope, lora,
     out[..., lora:].copy_(_rope_reference(q_rhi[..., nope:], positions,
                                          rope_dim=rope, theta=theta))
     return out
+
+
+if triton is not None:
+    @triton.jit
+    def _absorb_rope_exact_kernel(
+        q_ptr, wuk_ptr, pos_ptr, inv_ptr, out_ptr,
+        m, q_stride_m, q_stride_h, w_stride_h, w_stride_k, out_stride_m, out_stride_h,
+        NOPE_DIM: tl.constexpr, LATENT_DIM: tl.constexpr, ROPE_DIM: tl.constexpr,
+        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+    ):
+        """Fused decode query absorption (`q_nope @ W_UK`) and bit-exact interleaved RoPE
+        written directly to `[M, H, LATENT_DIM + ROPE_DIM]` BF16 in one launch."""
+        n_block = tl.program_id(0)
+        head = tl.program_id(1)
+        rows = tl.arange(0, BLOCK_M)
+        row_mask = rows < m
+        cols = n_block * BLOCK_N + tl.arange(0, BLOCK_N)
+        acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+        for k_start in tl.static_range(0, NOPE_DIM, BLOCK_K):
+            ks = k_start + tl.arange(0, BLOCK_K)
+            q_tile = tl.load(
+                q_ptr + rows[:, None] * q_stride_m + head * q_stride_h + ks[None, :],
+                mask=row_mask[:, None], other=0.0)
+            w_tile = tl.load(
+                wuk_ptr + head * w_stride_h + ks[:, None] * w_stride_k + cols[None, :])
+            acc += tl.dot(q_tile, w_tile, out_dtype=tl.float32)
+        tl.store(
+            out_ptr + rows[:, None] * out_stride_m + head * out_stride_h + cols[None, :],
+            acc.to(tl.bfloat16), mask=row_mask[:, None])
+        if n_block == 0:
+            o = tl.arange(0, ROPE_DIM)
+            pair = o // 2
+            even = (o % 2) == 0
+            pos = tl.load(pos_ptr + rows, mask=row_mask, other=0).to(tl.float32)
+            inv = tl.load(inv_ptr + pair)
+            angle = libdevice.mul_rn(pos[:, None], inv[None, :])
+            cs = libdevice.cos(angle)
+            sn = libdevice.sin(angle)
+            partner = tl.where(even, o + 1, o - 1)
+            base_in = q_ptr + rows[:, None] * q_stride_m + head * q_stride_h + NOPE_DIM
+            x = tl.load(base_in + o[None, :], mask=row_mask[:, None], other=0.0)
+            xp = tl.load(base_in + partner[None, :], mask=row_mask[:, None], other=0.0).to(tl.float32)
+            xf = x.to(tl.float32)
+            other = tl.where(even[None, :], -xp, xp)
+            rot = libdevice.add_rn(libdevice.mul_rn(xf, cs), libdevice.mul_rn(other, sn))
+            base_out = out_ptr + rows[:, None] * out_stride_m + head * out_stride_h + LATENT_DIM
+            tl.store(base_out + o[None, :], rot.to(tl.bfloat16), mask=row_mask[:, None])
+
+
+def absorb_rope_fused(q_rhi, wuk, positions, *, qk_nope, lora, rope_dim, theta, out=None):
+    """Single-launch decode query absorption (`q_rhi[..., :qk_nope] @ wuk`) plus
+    interleaved RoPE of `q_rhi[..., qk_nope:]` directly into `[rows, heads, lora + rope_dim]`.
+    Returns None when the shape or dtype falls outside the fused kernel contract."""
+    if (triton is None or not q_rhi.is_cuda or q_rhi.dtype != torch.bfloat16
+            or wuk.dtype != torch.bfloat16 or q_rhi.dim() != 3 or wuk.dim() != 3):
+        return None
+    rows, heads, width = (int(v) for v in q_rhi.shape)
+    nope, lora_i, rope = int(qk_nope), int(lora), int(rope_dim)
+    if (rows < 1 or rows > 32 or nope != 192 or lora_i != 512 or rope != 64
+            or width != nope + rope or tuple(wuk.shape) != (heads, nope, lora_i)
+            or q_rhi.stride(2) != 1 or wuk.stride(2) != 1 or int(positions.numel()) != rows):
+        return None
+    if out is None:
+        out = torch.empty((rows, heads, lora_i + rope), dtype=torch.bfloat16, device=q_rhi.device)
+    elif tuple(out.shape) != (rows, heads, lora_i + rope) or out.dtype != torch.bfloat16 or out.stride(2) != 1:
+        return None
+    from .fused_ops import _inv_freq
+
+    inv = _inv_freq(rope, theta, q_rhi.device)
+    pos = positions.reshape(-1)
+    bm = 16 if rows <= 16 else 32
+    _absorb_rope_exact_kernel[(lora_i // 64, heads)](
+        q_rhi, wuk, pos, inv, out,
+        rows,
+        q_rhi.stride(0), q_rhi.stride(1),
+        wuk.stride(0), wuk.stride(1),
+        out.stride(0), out.stride(1),
+        NOPE_DIM=nope, LATENT_DIM=lora_i, ROPE_DIM=rope,
+        BLOCK_M=bm, BLOCK_N=64, BLOCK_K=64,
+        num_warps=8, num_stages=3,
+    )
+    return out

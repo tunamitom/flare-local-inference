@@ -962,6 +962,26 @@ class MoEBlock:
                         logits = fold[:, :r1 - r0].contiguous()
                         gate_up = fold[:, r1 - r0:].to(x.dtype)
                         shared_gate, shared_up = gate_up[:, :g1 - g0], gate_up[:, g1 - g0:]
+                elif (r1 == g0 and g1 == u0 and in_decode_scope(x, max_rows=32)
+                      and x.is_cuda and x.dtype == torch.bfloat16
+                      and _MOE_SW.get("dual_moe_tc") == "on"):
+                    from .attention import diet
+                    from .fused_ops import dual_moe_tc_linear
+
+                    if diet("diet_glue"):
+                        route_ids = torch.int32
+                    dual = dual_moe_tc_linear(x, packed.packed[g0:u1], packed.packed[r0:r1])
+                    if dual is not None:
+                        gate_up, logits = dual
+                        shared_gate, shared_up = gate_up[:, :g1 - g0], gate_up[:, g1 - g0:]
+                    else:
+                        from .fused_ops import router_gemv_bf16_f32
+
+                        logits = router_gemv_bf16_f32(x, packed.packed[r0:r1])
+                        if logits is None:
+                            logits = x.float() @ self._router_f32_t(packed)
+                        gate_up = x @ packed.packed[g0:u1].T
+                        shared_gate, shared_up = gate_up[:, :g1 - g0], gate_up[:, g1 - g0:]
                 elif g1 == u0 and in_decode_scope(x, max_rows=32):
                     # consult18 P7: decode-family rows run shared gate + up as ONE
                     # GEMM over the adjacent packed rows (cuBLAS picks a slow

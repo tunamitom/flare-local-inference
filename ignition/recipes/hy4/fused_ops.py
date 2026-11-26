@@ -343,6 +343,52 @@ def _expand_gate_kernel(o_ptr, w_ptr, g_ptr, lse_ptr, sink_ptr, out_ptr, HEADS, 
     tl.store(out_ptr + r * (HEADS * V) + col, libdevice.mul_rn(e, s).to(tl.bfloat16), mask=v < V)
 
 
+@triton.jit
+def _expand_gate_tc_kernel(
+    o_ptr, w_ptr, g_ptr, lse_ptr, sink_ptr, out_ptr,
+    M, HEADS, V: tl.constexpr, D: tl.constexpr,
+    o_sr, o_sh, w_sh, w_sv, g_stride, lse_sr, lse_sh,
+    BLOCK_M: tl.constexpr, BLOCK_V: tl.constexpr, BLOCK_K: tl.constexpr,
+    HAS_SINK: tl.constexpr, LN2_F64: tl.constexpr,
+):
+    """Tensor-core W_UV expansion + optional sink fold + sigmoid gate, reading
+    W_UV once across all M rows instead of reloading per row."""
+    vb = tl.program_id(0)
+    h = tl.program_id(1).to(tl.int64)
+    rows = tl.arange(0, BLOCK_M)
+    rmask = rows < M
+    v = vb * BLOCK_V + tl.arange(0, BLOCK_V)
+
+    if HAS_SINK:
+        lse_val = tl.load(
+            lse_ptr + rows.to(tl.int64) * lse_sr + h * lse_sh, mask=rmask, other=0.0).to(tl.float64)
+        sink_val = tl.load(sink_ptr + h).to(tl.float64)
+        lse_e = lse_val * LN2_F64
+        factor64 = 1.0 / (1.0 + tl.exp(-(lse_e - sink_val)))
+        factor_o = factor64.to(tl.bfloat16).to(tl.float32)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_V), dtype=tl.float32)
+    for k0 in tl.static_range(0, D, BLOCK_K):
+        ks = k0 + tl.arange(0, BLOCK_K)
+        o_tile = tl.load(
+            o_ptr + rows[:, None].to(tl.int64) * o_sr + h * o_sh + ks[None, :],
+            mask=rmask[:, None], other=0.0)
+        if HAS_SINK:
+            o_tile = (o_tile.to(tl.float32) * factor_o[:, None]).to(tl.bfloat16)
+        w_tile = tl.load(w_ptr + h * w_sh + v[None, :].to(tl.int64) * w_sv + ks[:, None])
+        acc += tl.dot(o_tile, w_tile, out_dtype=tl.float32)
+
+    e = acc.to(tl.bfloat16).to(tl.float32)
+    col = h * V + v
+    g = tl.load(
+        g_ptr + rows[:, None].to(tl.int64) * g_stride + col[None, :],
+        mask=rmask[:, None], other=0.0).to(tl.float32)
+    s = libdevice.div_rn(1.0, 1.0 + libdevice.exp(-g)).to(tl.bfloat16).to(tl.float32)
+    tl.store(
+        out_ptr + rows[:, None].to(tl.int64) * (HEADS * V) + col[None, :],
+        libdevice.mul_rn(e, s).to(tl.bfloat16), mask=rmask[:, None])
+
+
 def expand_gate(out, wuv, gate_raw, *, block_v=32, lse=None, sink=None):
     """`(einsum("rhd,hvd->rhv", out.float(), wuv.float()).to(bf16) * sigmoid(gate)).reshape(rows, -1)`
     up to the expansion's FP32 summation order, for BF16 operands; None if not that shape.
@@ -372,6 +418,19 @@ def expand_gate(out, wuv, gate_raw, *, block_v=32, lse=None, sink=None):
         lse_arg, sink_arg = out, out
         lse_sr, lse_sh = 0, 0
     flat = torch.empty((rows, heads * V), dtype=torch.bfloat16, device=out.device)
+    if rows >= 4 and V % 64 == 0 and D % 128 == 0:
+        if rows <= 16:
+            bm, bv, bk, nw, ns = 16, (64 if rows >= 12 else 32), 128, (8 if rows >= 12 else 4), 3
+        else:
+            bm, bv, bk, nw, ns = 32, 32, 64, 4, 2
+        _expand_gate_tc_kernel[(V // bv, heads)](
+            out, wuv, g, lse_arg, sink_arg, flat,
+            rows, heads, V, D,
+            out.stride(0), out.stride(1), wuv.stride(0), wuv.stride(1), g.stride(0),
+            lse_sr, lse_sh,
+            BLOCK_M=bm, BLOCK_V=bv, BLOCK_K=bk, HAS_SINK=has_sink, LN2_F64=_LN2_F64,
+            num_warps=nw, num_stages=ns, enable_reflect_ftz=False)
+        return flat
     _expand_gate_kernel[(rows * heads, triton.cdiv(V, block_v))](
         out, wuv, g, lse_arg, sink_arg, flat, heads, V, D,
         out.stride(0), out.stride(1), wuv.stride(0), wuv.stride(1), g.stride(0),
@@ -1189,6 +1248,63 @@ def extract_top_offers(candidate_scores, offer):
             scores, out, width, OFFER=int(offer),
             NCAND=triton.next_power_of_2(max(width, int(offer))), num_warps=8)
     return out
+
+
+@triton.jit
+def _sort_topk_2048_kernel(
+    val_ptr, idx_ptr,
+    out_val_ptr, out_pos_ptr,
+    WIDTH: tl.constexpr,
+    WORLD: tl.constexpr, RANK: tl.constexpr,
+    MAP_GLOBAL: tl.constexpr,
+):
+    """Sort 2048 `(value, index)` outputs from `run_row_topk` in descending score
+    order with ascending index tie-breaking (bit-identical to `torch.topk(..., sorted=True)`),
+    fusing global position mapping when `MAP_GLOBAL` is set."""
+    r = tl.program_id(0).to(tl.int64)
+    i = tl.arange(0, WIDTH)
+    v = tl.load(val_ptr + r * WIDTH + i)
+    idx = tl.load(idx_ptr + r * WIDTH + i)
+    bits = v.to(tl.uint32, bitcast=True)
+    bits = tl.where((bits & 0x7FFFFFFF) == 0, tl.full((WIDTH,), 0, dtype=tl.uint32), bits)
+    is_neg = (bits & 0x80000000) != 0
+    ord_v = tl.where(is_neg, ~bits, bits | 0x80000000)
+    idx_u = tl.where(idx >= 0, idx.to(tl.uint32), tl.full((WIDTH,), 0x7FFFFFFF, dtype=tl.uint32))
+    inv_idx = (~idx_u) & 0xFFFFFFFF
+    key = (ord_v.to(tl.uint64) << 32) | inv_idx.to(tl.uint64)
+    skey = tl.sort(key, descending=True)
+    s_ord = (skey >> 32).to(tl.uint32)
+    s_inv_idx = (skey & 0xFFFFFFFF).to(tl.uint32)
+    s_idx_u = (~s_inv_idx) & 0xFFFFFFFF
+    s_pos_neg = (s_ord & 0x80000000) == 0
+    s_bits = tl.where(s_pos_neg, ~s_ord, s_ord & 0x7FFFFFFF)
+    sv = s_bits.to(tl.float32, bitcast=True)
+    sidx = tl.where(s_idx_u == 0x7FFFFFFF, tl.full((WIDTH,), -1, dtype=tl.int32), s_idx_u.to(tl.int32))
+    finite = (sv == sv) & (tl.abs(sv) != float("inf")) & (sidx >= 0)
+    if MAP_GLOBAL:
+        out_p = tl.where(finite, sidx * WORLD + RANK, -1).to(tl.int32)
+    else:
+        out_p = tl.where(finite, sidx, -1).to(tl.int32)
+    tl.store(out_val_ptr + r * WIDTH + i, tl.where(finite, sv, float("-inf")))
+    tl.store(out_pos_ptr + r * WIDTH + i, out_p)
+
+
+def sort_topk_2048(values, indices, *, world=1, rank=0, map_global=True):
+    """Sort `[rows, 2048]` FP32 values and int32 indices descending by score
+    (ascending index on ties), optionally mapping valid indices to `idx * world + rank`."""
+    rows, width = (int(v) for v in values.shape)
+    if width != 2048:
+        raise ValueError(f"sort_topk_2048 requires width=2048, got {width}")
+    vals = values.float().contiguous()
+    idxs = indices.to(torch.int32).contiguous()
+    out_v = torch.empty((rows, width), dtype=torch.float32, device=vals.device)
+    out_p = torch.empty((rows, width), dtype=torch.int32, device=vals.device)
+    if rows:
+        _sort_topk_2048_kernel[(rows,)](
+            vals, idxs, out_v, out_p,
+            WIDTH=2048, WORLD=int(world), RANK=int(rank), MAP_GLOBAL=bool(map_global),
+            num_warps=8)
+    return out_v, out_p
 
 
 @triton.jit
@@ -2441,3 +2557,121 @@ def dfly_build_sparse_indices(hist_local_plane, hist_count_plane, row_ids, ancho
         out_sel, out_cnt, T, dt, int(world), int(rank),
         W=W, BLOCK_T=block_t, num_warps=8 if block_t >= 2048 else 4)
     return out_sel, out_cnt
+
+
+# --------------------------------------------------------------------------
+# SM120 b12x BF16 tensor-core GEMV and fused dual-output MoE input GEMV.
+# Reuses one preallocated scratch/flags pair per device (serial layer loop;
+# flags reset to zero inside each split-K launch before returning).
+# --------------------------------------------------------------------------
+_TC_GEMV_SCRATCH: dict = {}
+_TC_GEMV_COMPILED: dict = {}
+
+
+def _tc_gemv_workspace(device, *, need_scratch, need_flags):
+    key = torch.device(device)
+    entry = _TC_GEMV_SCRATCH.get(key)
+    if entry is not None and entry[0].numel() >= need_scratch and entry[1].numel() >= need_flags:
+        return entry
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    # Pre-size generously on first eager call so later bucket captures never reallocate.
+    sc_n = max(int(need_scratch), 64 * 12 * 4 * 128)
+    fl_n = max(int(need_flags), 64)
+    entry = (
+        torch.empty((sc_n,), dtype=torch.float32, device=key),
+        torch.zeros((fl_n,), dtype=torch.uint32, device=key),
+    )
+    _TC_GEMV_SCRATCH[key] = entry
+    return entry
+
+
+def tc_gemv_linear(x, weight, *, split_k=1, output_dtype="bfloat16"):
+    """Run b12x `TensorCoreGemvKernel` for small-M BF16 linear `x @ weight.T`.
+    Returns None when shapes, alignment, or CUDA-graph compilation state cannot use it."""
+    if (not x.is_cuda or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16
+            or x.dim() != 2 or weight.dim() != 2 or x.stride(1) != 1 or weight.stride(1) != 1):
+        return None
+    rows, K = (int(v) for v in x.shape)
+    N, wK = (int(v) for v in weight.shape)
+    sk = int(split_k)
+    if (rows < 1 or rows > 32 or wK != K or K % 64 != 0 or N % 16 != 0
+            or (K // 64) % sk != 0 or x.data_ptr() % 16 != 0 or weight.data_ptr() % 16 != 0
+            or x.stride(0) % 8 != 0 or weight.stride(0) % 8 != 0):
+        return None
+    max_rows = ((rows + 7) // 8) * 8
+    ordinal = int(x.device.index or 0)
+    ckey = ("single", ordinal, max_rows, sk, N, K, output_dtype)
+    launcher = _TC_GEMV_COMPILED.get(ckey)
+    if launcher is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        try:
+            from flashinfer.experimental.b12x.gemm.bf16_gemv._tensor_core import compile_tc_projection
+        except Exception:
+            try:
+                from b12x.gemm.bf16_gemv._tensor_core import compile_tc_projection
+            except Exception:
+                return None
+        launcher = compile_tc_projection(ordinal, max_rows, sk, N, K, output_dtype)
+        _TC_GEMV_COMPILED[ckey] = launcher
+    n_blocks = (N + 15) // 16
+    need_sc = max(1, n_blocks * sk * (max_rows // 8) * 128) if sk > 1 else 1
+    need_fl = max(1, n_blocks) if sk > 1 else 1
+    ws = _tc_gemv_workspace(x.device, need_scratch=need_sc, need_flags=need_fl)
+    if ws is None:
+        return None
+    scratch, flags = ws
+    out_dt = torch.float32 if output_dtype == "float32" else torch.bfloat16
+    out = torch.empty((rows, N), dtype=out_dt, device=x.device)
+    launcher(x, weight, out, scratch=scratch, flags=flags)
+    return out
+
+
+def dual_moe_tc_linear(x, w_shared_gu, w_router):
+    """Fused single-launch MoE input projection via b12x `DualBf16TCGemvKernel`:
+    returns `(shared_gate_up [M, N_a] BF16, router_logits [M, N_b] FP32)` or None."""
+    if (not x.is_cuda or x.dtype != torch.bfloat16
+            or w_shared_gu.dtype != torch.bfloat16 or w_router.dtype != torch.bfloat16
+            or x.dim() != 2 or w_shared_gu.dim() != 2 or w_router.dim() != 2
+            or x.stride(1) != 1 or w_shared_gu.stride(1) != 1 or w_router.stride(1) != 1):
+        return None
+    rows, K = (int(v) for v in x.shape)
+    n_a, k_a = (int(v) for v in w_shared_gu.shape)
+    n_b, k_b = (int(v) for v in w_router.shape)
+    if (rows < 1 or rows > 32 or k_a != K or k_b != K or K % 64 != 0
+            or n_a % 16 != 0 or n_b % 16 != 0
+            or x.data_ptr() % 16 != 0 or w_shared_gu.data_ptr() % 16 != 0
+            or w_router.data_ptr() % 16 != 0
+            or x.stride(0) % 8 != 0 or w_shared_gu.stride(0) % 8 != 0
+            or w_router.stride(0) % 8 != 0):
+        return None
+    max_rows = ((rows + 7) // 8) * 8
+    chunks = K // 64
+    pref = (3, 6, 4, 2, 1) if 9 <= rows <= 16 else (6, 4, 3, 2, 1)
+    sk = next((s for s in pref if chunks % s == 0), 1)
+    ordinal = int(x.device.index or 0)
+    ckey = ("dual", ordinal, max_rows, sk, n_a, n_b, K)
+    launcher = _TC_GEMV_COMPILED.get(ckey)
+    if launcher is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        try:
+            from flashinfer.experimental.b12x.gemm.bf16_gemv._dual_tc import compile_dual_tc_projection
+        except Exception:
+            try:
+                from b12x.gemm.bf16_gemv._dual_tc import compile_dual_tc_projection
+            except Exception:
+                return None
+        launcher = compile_dual_tc_projection(ordinal, max_rows, sk, n_a, n_b, K)
+        _TC_GEMV_COMPILED[ckey] = launcher
+    total_blocks = (n_a + 15) // 16 + (n_b + 15) // 16
+    need_sc = total_blocks * sk * (max_rows // 8) * 128
+    ws = _tc_gemv_workspace(x.device, need_scratch=need_sc, need_flags=total_blocks)
+    if ws is None:
+        return None
+    scratch, flags = ws
+    out_a = torch.empty((rows, n_a), dtype=torch.bfloat16, device=x.device)
+    out_b = torch.empty((rows, n_b), dtype=torch.float32, device=x.device)
+    launcher(x, w_shared_gu, w_router, out_a, out_b, scratch=scratch, flags=flags)
+    return out_a, out_b
