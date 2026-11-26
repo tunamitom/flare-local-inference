@@ -448,16 +448,22 @@ def _moe_state(builder, prefix, *, dense=False):
     c = config.text
     hidden = config.hidden
     if dense:
-        weights = DenseMlpWeights(
-            gate_proj=builder.linear(f"{prefix}.gate_proj", (c["intermediate_size"], hidden),
-                                    row_range=sharding.dense_range),
-            up_proj=builder.linear(f"{prefix}.up_proj", (c["intermediate_size"], hidden),
-                                   row_range=sharding.dense_range),
-            down_proj=builder.linear(f"{prefix}.down_proj", (hidden, c["intermediate_size"]),
-                                    column_range=sharding.dense_range))
-        for name in ("gate_proj", "up_proj", "down_proj"):
-            if getattr(weights, name).dtype != torch.bfloat16:
+        gate_proj = builder.linear(f"{prefix}.gate_proj", (c["intermediate_size"], hidden),
+                                   row_range=sharding.dense_range)
+        up_proj = builder.linear(f"{prefix}.up_proj", (c["intermediate_size"], hidden),
+                                 row_range=sharding.dense_range)
+        down_proj = builder.linear(f"{prefix}.down_proj", (hidden, c["intermediate_size"]),
+                                   column_range=sharding.dense_range)
+        for name, tensor in (("gate_proj", gate_proj), ("up_proj", up_proj), ("down_proj", down_proj)):
+            if tensor.dtype != torch.bfloat16:
                 raise ValueError(f"{prefix}.{name}: dense FFN stays BF16")
+        inter_local = int(gate_proj.shape[0])
+        gate_up = torch.cat((gate_proj, up_proj), dim=0).contiguous()
+        weights = DenseMlpWeights(
+            gate_proj=gate_up[:inter_local],
+            up_proj=gate_up[inter_local:],
+            down_proj=down_proj,
+            gate_up_proj=gate_up)
         return DenseBlock(weights, loader.device)
     router = RouterWeights(
         gate=builder.matrix(f"{prefix}.gate", (config.experts, hidden)),
@@ -552,8 +558,11 @@ def _moe_state(builder, prefix, *, dense=False):
     # weights become views of the packed rows (the loaded copies are released).
     packed_moe = PackedMoEInputProjections.build(router, shared)
     router = replace(router, gate=packed_moe.rows("router"))
+    g0, g1 = packed_moe.slices["shared_gate"]
+    u0, u1 = packed_moe.slices["shared_up"]
     shared = replace(shared, gate_proj=packed_moe.rows("shared_gate"),
-                     up_proj=packed_moe.rows("shared_up"))
+                     up_proj=packed_moe.rows("shared_up"),
+                     gate_up_proj=packed_moe.packed[g0:u1] if g1 == u0 else None)
     return MoEBlock(router=router, shared=shared, routed=routed, config=config,
                     device=loader.device, packed_input=packed_moe)
 

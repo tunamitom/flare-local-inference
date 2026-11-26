@@ -51,6 +51,47 @@ def _diet2():
     return SWITCHES.get("diet2") == "on"
 
 
+_L2_PREFETCH_HANDLES = {}
+
+
+def _l2_prefetch_handles(device):
+    key = (device.type, device.index)
+    handles = _L2_PREFETCH_HANDLES.get(key)
+    if handles is None:
+        handles = _L2_PREFETCH_HANDLES[key] = (
+            torch.cuda.Stream(device=device),
+            torch.cuda.Event(),
+            torch.cuda.Event(),
+            torch.empty((64,), dtype=torch.int64, device=device),
+        )
+    return handles
+
+
+def _l2_prefetch_fork(tensor, rows, *, programs=16):
+    if not (isinstance(tensor, torch.Tensor) and tensor.is_cuda and 1 <= int(rows) <= 32):
+        return None
+    from .runtime import SWITCHES
+    from .w8 import _DECODE_SCOPE
+
+    if not (_DECODE_SCOPE.get() and SWITCHES.get("l2_prefetch") == "on"):
+        return None
+    from .fused_ops import prefetch_weight_l2
+
+    stream, start_ev, done_ev, sums = _l2_prefetch_handles(tensor.device)
+    main = torch.cuda.current_stream(tensor.device)
+    start_ev.record(main)
+    stream.wait_event(start_ev)
+    with torch.cuda.stream(stream):
+        prefetch_weight_l2(tensor, sums, programs=programs)
+    done_ev.record(stream)
+    return done_ev
+
+
+def _l2_prefetch_join(done_ev):
+    if done_ev is not None:
+        torch.cuda.current_stream().wait_event(done_ev)
+
+
 @dataclass
 class Hy4Cache:
     """Per-rank latent and index-key records for `rows` request rows.
@@ -354,6 +395,13 @@ class Hy4Cache:
             latent.reshape(int(pos.shape[0]), -1).to(torch.bfloat16).contiguous(), self.short[layer],
             slots.contiguous(), plan=self.short_writer_plan)
 
+    @staticmethod
+    def _skip_short_write():
+        from .lanes import geometry
+
+        g = geometry()
+        return bool(g is not None and g.get("skip_short"))
+
     def write_latent(self, layer, tokens, positions, latent):
         """Store this layer's latent records at the tokens' OWNED physical slots.
 
@@ -362,7 +410,7 @@ class Hy4Cache:
         readers consume (`_GLM_NSA_RECORD_BYTES` per record).
         """
         if layer in self.records:
-            if layer in self.short:
+            if layer in self.short and not self._skip_short_write():
                 self._write_short(layer, tokens, positions, latent)
             kept, slots = self._owned_slots(tokens, positions)
             if int(kept.numel()):
@@ -398,7 +446,7 @@ class Hy4Cache:
 
     def write_index_keys(self, owner, tokens, positions, keys):
         self._store(self.index[owner], tokens, positions, keys)
-        if owner in self.short_index:
+        if owner in self.short_index and not self._skip_short_write():
             table = self.short_index[owner]
             slots = self._short_slots(tokens, positions, int(table.shape[0]) - 1)
             table.index_copy_(0, slots, keys.reshape(int(slots.shape[0]), -1).to(table.dtype))
@@ -1018,8 +1066,12 @@ class Hy4Decoder:
                                    call_shape=call_shape)
             return attn.gate_and_project(attended.output, x)
         if use_short:
-            attended = attn.attend(q_local, self.cache.short_latents(kv_layer), selected, counts,
-                                   fold_sink=True, expand=False, call_shape=call_shape)
+            o_pf = _l2_prefetch_fork(attn.weights.o_proj, x.shape[0], programs=16)
+            try:
+                attended = attn.attend(q_local, self.cache.short_latents(kv_layer), selected, counts,
+                                       fold_sink=True, expand=False, call_shape=call_shape)
+            finally:
+                _l2_prefetch_join(o_pf)
             fused = attn.expand_gate_project(attended.output, x)
             if fused is not None:
                 return fused
@@ -1027,8 +1079,18 @@ class Hy4Decoder:
         q_all = self.collectives.all_gather_heads(q_local)
         partial = attn.attend(q_all, self.cache.latents(kv_layer), selected, counts,
                               fold_sink=False, expand=False, call_shape=call_shape)
-        out, lse = self.collectives.lse_reduce(
-            partial.output, partial.lse, partials_sink_folded=partial.provenance.sink_folded)
+        o_pf = _l2_prefetch_fork(attn.weights.o_proj, x.shape[0], programs=16)
+        try:
+            out, lse = self.collectives.lse_reduce(
+                partial.output, partial.lse, partials_sink_folded=partial.provenance.sink_folded)
+        finally:
+            _l2_prefetch_join(o_pf)
+        from .runtime import SWITCHES as _DFSW
+
+        if _DFSW.get("sink_expand_fuse") == "on":
+            fused = attn.expand_gate_project(out, x, lse=lse)
+            if fused is not None:
+                return fused
         out, lse = attn.fold_sink(out, lse, call_shape=call_shape)
         fused = attn.expand_gate_project(out, x)
         if fused is not None:
@@ -1104,9 +1166,13 @@ class Hy4Decoder:
                 kept_identity=(int(kept.numel()) == total_q and _diet2()))
         else:
             self.cache.begin_forward(token_rows, write_pos)
+        next_pf = None
         try:
-            for layer in dfly.layers:
+            n_dfly = len(dfly.layers)
+            for idx, layer in enumerate(dfly.layers):
                 x = rms_norm(h, layer.input_norm, eps)
+                _l2_prefetch_join(next_pf)
+                next_pf = None
                 attn_out = self._dfly_attention(
                     layer, x, positions, token_rows, rows_t, anchors_t,
                     query_width=W, call_shape=call_shape,
@@ -1115,8 +1181,13 @@ class Hy4Decoder:
                 h = h + self.collectives.all_reduce(attn_out)
                 x = rms_norm(h, layer.post_attention_norm, eps)
                 mlp_out = layer.mlp.forward(x)
+                if idx + 1 < n_dfly:
+                    packed_next = dfly.layers[idx + 1].attention.weights.packed_input
+                    if packed_next is not None:
+                        next_pf = _l2_prefetch_fork(packed_next.packed, total_q, programs=24)
                 h = h + self.collectives.all_reduce(mlp_out)
         finally:
+            _l2_prefetch_join(next_pf)
             self.cache._forward_memo.pop(id(token_rows), None)
             self.cache._kept_identity.pop(id(token_rows), None)
         z = rms_norm(h[:bs * W], dfly.final_norm, eps).view(bs, W, -1)
@@ -1296,19 +1367,27 @@ class Hy4Decoder:
                 token_rows = self._token_rows(token_ids.shape, rows)
                 visible = positions + 1
                 self.cache.begin_forward_host(token_rows, positions, row=row_id, start=start)
-                visible_max = (start + width
-                               if self.collectives.world_size > 1 and call_shape.short_context_bypass
-                               and call_shape.is_decode_graph else None)
                 world = int(getattr(self.collectives, "world_size", 1))
                 rank = int(getattr(self.collectives, "rank", 0))
                 end = start + width
-                geometry = {"owned_max": (max(end - rank, 0) + world - 1) // world,
-                            "base": self.cache.base_of(row_id)}
                 S = int(getattr(self.cache, "short_capacity", 0) or 0)
+                prefill_short = bool(
+                    S and world > 1 and SWITCHES.get("short_kv") == "on"
+                    and SWITCHES.get("prefill_short_kv") == "on"
+                    and call_shape.is_prefill_graph
+                    and end <= max(self.config.text["index_topk"], S))
+                visible_max = (end
+                               if (world > 1 and call_shape.short_context_bypass
+                                   and call_shape.is_decode_graph) or prefill_short
+                               else None)
                 if (S and visible_max is not None and self.config.text["index_topk"] < end <= S
                         and SWITCHES.get("short_kv") == "on"):
                     # the local (replicated-key) regime scores this row's short keys
-                    geometry = {"owned_max": end, "base": row_id * S}
+                    geometry = {"owned_max": end, "base": row_id * S, "skip_short": False}
+                else:
+                    geometry = {"owned_max": (max(end - rank, 0) + world - 1) // world,
+                                "base": self.cache.base_of(row_id),
+                                "skip_short": bool(S and start >= S)}
                 deferred = getattr(self.collectives, "deferred_checks", None)
                 if deferred is not None:
                     deferred.clear()
@@ -1384,39 +1463,51 @@ class Hy4Decoder:
             state.streams[:streams.streams.shape[0]] = streams.streams
         post = y = None
         mlp_out = None
-        for index, layer in enumerate(self.weights.layers):
-            if index == 0:
+        layers = self.weights.layers
+        n_layers = len(layers)
+        next_pf = None
+        try:
+            for index, layer in enumerate(layers):
+                if index == 0:
+                    with TIMER.phase("ihc"):
+                        post, y = layer.attn_ihc.pre(streams.streams)
+                        y = rms_norm(y, layer.input_norm, self.config.text["rms_norm_eps"])
+                else:
+                    with TIMER.phase("ihc"):
+                        streams.streams, post, y = previous_ffn.post_pre(
+                            mlp_out, streams.streams, post, layer.attn_ihc,
+                            norm_weight=layer.input_norm)
+                WATCH.check("ihc", index, y=y, streams=streams.streams)
+                _l2_prefetch_join(next_pf)
+                next_pf = None
+                attn_out = self._attention(layer, y, positions, token_rows, visible,
+                                           call_shape=call_shape, visible_max=visible_max)
+                WATCH.check("attn.fold_expand_gate", index, attn_out=attn_out)
+                with TIMER.phase("comm.all_reduce.attn"):
+                    attn_out = self.collectives.all_reduce(attn_out)  # D4 (o_proj shard)
+                WATCH.check("comm.all_reduce.attn", index, attn_out=attn_out)
                 with TIMER.phase("ihc"):
-                    post, y = layer.attn_ihc.pre(streams.streams)
-                    y = rms_norm(y, layer.input_norm, self.config.text["rms_norm_eps"])
-            else:
-                with TIMER.phase("ihc"):
-                    streams.streams, post, y = previous_ffn.post_pre(
-                        mlp_out, streams.streams, post, layer.attn_ihc,
-                        norm_weight=layer.input_norm)
-            WATCH.check("ihc", index, y=y, streams=streams.streams)
-            attn_out = self._attention(layer, y, positions, token_rows, visible,
-                                       call_shape=call_shape, visible_max=visible_max)
-            WATCH.check("attn.fold_expand_gate", index, attn_out=attn_out)
-            with TIMER.phase("comm.all_reduce.attn"):
-                attn_out = self.collectives.all_reduce(attn_out)  # D4 (o_proj shard)
-            WATCH.check("comm.all_reduce.attn", index, attn_out=attn_out)
-            with TIMER.phase("ihc"):
-                streams.streams, post, y = layer.attn_ihc.post_pre(
-                    attn_out, streams.streams, post, layer.ffn_ihc,
-                    norm_weight=layer.post_attention_norm)
-            # D4: the MoE/dense-FFN outputs are intermediate-sharded partial
-            # sums (the layer-0 dense FFN is `mlp.forward` at layer 0). The
-            # shared-expert overlap is a per-graph-family decision (consult7 §5
-            # / consult8 §6): decode graphs overlap, prefill graphs do not.
-            # (`moe.route_shared` / `moe.routed` time inside `moe.py`.)
-            WATCH.check("ihc.post_attention", index, y=y, streams=streams.streams)
-            mlp_out = layer.mlp.forward(y, overlap_shared=call_shape.overlap_shared_expert)
-            WATCH.check("moe", index, mlp_out=mlp_out)
-            with TIMER.phase("comm.all_reduce.mlp"):
-                mlp_out = self.collectives.all_reduce(mlp_out)
-            WATCH.check("comm.all_reduce.mlp", index, mlp_out=mlp_out)
-            previous_ffn = layer.ffn_ihc
+                    streams.streams, post, y = layer.attn_ihc.post_pre(
+                        attn_out, streams.streams, post, layer.ffn_ihc,
+                        norm_weight=layer.post_attention_norm)
+                # D4: the MoE/dense-FFN outputs are intermediate-sharded partial
+                # sums (the layer-0 dense FFN is `mlp.forward` at layer 0). The
+                # shared-expert overlap is a per-graph-family decision (consult7 §5
+                # / consult8 §6): decode graphs overlap, prefill graphs do not.
+                # (`moe.route_shared` / `moe.routed` time inside `moe.py`.)
+                WATCH.check("ihc.post_attention", index, y=y, streams=streams.streams)
+                mlp_out = layer.mlp.forward(y, overlap_shared=call_shape.overlap_shared_expert)
+                WATCH.check("moe", index, mlp_out=mlp_out)
+                if index + 1 < n_layers:
+                    packed_next = layers[index + 1].attention.weights.packed_input
+                    if packed_next is not None:
+                        next_pf = _l2_prefetch_fork(packed_next.packed, y.shape[0], programs=24)
+                with TIMER.phase("comm.all_reduce.mlp"):
+                    mlp_out = self.collectives.all_reduce(mlp_out)
+                WATCH.check("comm.all_reduce.mlp", index, mlp_out=mlp_out)
+                previous_ffn = layer.ffn_ihc
+        finally:
+            _l2_prefetch_join(next_pf)
         with TIMER.phase("ihc"):
             streams.streams = previous_ffn.post(mlp_out, streams.streams, post)
             hidden = self.weights.hc_head.merge(streams.streams)
@@ -1527,8 +1618,12 @@ class Hy4Decoder:
                         mlp_out, streams.streams, post, layer.attn_ihc,
                         norm_weight=layer.input_norm)
             PROBE.add("y_attn_in", index, y)
+            from .lanes import geometry
+
+            g = geometry()
+            vmax = g.get("visible_max") if g is not None else None
             attn_out = yield from self._attention_gen(layer, y, positions, token_rows, visible,
-                                                      call_shape=call_shape, visible_max=None)
+                                                      call_shape=call_shape, visible_max=vmax)
             PROBE.add("attn_out", index, attn_out)
             with TIMER.phase("comm.all_reduce.attn"):
                 attn_out = self.collectives.all_reduce(attn_out)
@@ -1670,13 +1765,30 @@ class Hy4Decoder:
         world = int(getattr(self.collectives, "world_size", 1))
         rank = int(getattr(self.collectives, "rank", 0))
         base = self.cache.base_of(row)
+        from .runtime import SWITCHES as _OV_SW
+
+        S = int(getattr(self.cache, "short_capacity", 0) or 0)
+        topk = int(self.config.text["index_topk"])
+        prefill_short_on = bool(
+            S and world > 1 and _OV_SW.get("short_kv") == "on"
+            and _OV_SW.get("prefill_short_kv") == "on")
         geometries = []
         for index in (0, 1):
+            h_start = start + index * half
             end = start + (index + 1) * half              # the half's widest visible length
-            geometries.append({"owned_max": (max(end - rank, 0) + world - 1) // world,
-                               "base": base})
+            if prefill_short_on and topk < end <= S:
+                geometries.append({"owned_max": end, "base": row * S,
+                                   "visible_max": end, "skip_short": False})
+            elif prefill_short_on and end <= topk:
+                geometries.append({"owned_max": (max(end - rank, 0) + world - 1) // world,
+                                   "base": base, "visible_max": end, "skip_short": False})
+            else:
+                geometries.append({"owned_max": (max(end - rank, 0) + world - 1) // world,
+                                   "base": base, "visible_max": None,
+                                   "skip_short": bool(S and h_start >= S)})
         for index in (0, 1):
-            self.cache.begin_forward(halves[index][2], halves[index][1])
+            self.cache.begin_forward_host(halves[index][2], halves[index][1],
+                                          row=row, start=start + index * half)
         deferred = getattr(self.collectives, "deferred_checks", None)
         if deferred is not None:
             deferred.clear()
@@ -2031,10 +2143,32 @@ class Hy4Decoder:
         schedule = SCHEDULE[family]
         topk = self.config.text["index_topk"]
         world, rank = self.collectives.world_size, self.collectives.rank
+        from .lanes import lane
+        from .runtime import SWITCHES as _SW
+
+        short_kv_on = bool(world > 1 and layer.index in self.cache.short
+                           and _SW.get("short_kv") == "on")
+        S = self.cache.short_capacity
+        decode_bypass = bool(world > 1 and call_shape.short_context_bypass
+                             and call_shape.is_decode_graph)
+        prefill_bypass = bool(short_kv_on and call_shape.is_prefill_graph
+                              and _SW.get("prefill_short_kv") == "on"
+                              and visible_max is not None)
+        if decode_bypass and visible_max is None:   # a direct call: read the device here
+            visible_max = int(visible.max())
+        short = bool((decode_bypass or prefill_bypass)
+                     and visible_max is not None and visible_max <= topk)
+        use_short_bypass = bool(short and short_kv_on)
+        use_short_local = bool(not short and S and visible_max is not None and visible_max <= S
+                               and short_kv_on
+                               and (call_shape.is_decode_graph or prefill_bypass))
         # The `kv_b` two-wirings (consult8 §5): decode keeps the owner-side
         # absorb (weight reads stay this rank's shard rows); prefill gathers
-        # UNABSORBED queries and absorbs + expands locally.
-        local_absorb_after_gather = world > 1 and call_shape.query_wiring == "unabsorbed-local-absorb"
+        # UNABSORBED queries and absorbs + expands locally (except under
+        # prefill short-KV bypass/local, where each rank attends its own heads).
+        local_absorb_after_gather = (world > 1
+                                     and call_shape.query_wiring == "unabsorbed-local-absorb"
+                                     and not (use_short_bypass or use_short_local))
         with TIMER.phase("attn.project"):
             bundle = attn.project_packed(y, positions, absorb=not local_absorb_after_gather,
                                          with_index_keys=attn.weights.indexer is not None)
@@ -2061,22 +2195,18 @@ class Hy4Decoder:
                                        call_shape=call_shape)
             with TIMER.phase("attn.fold_expand_gate"):
                 return attn.gate_and_project(attended.output, y)
-        short = call_shape.short_context_bypass and call_shape.is_decode_graph
-        if short:
-            if visible_max is None:   # a direct call: read the device here
-                visible_max = int(visible.max())
-            short = visible_max <= topk
-        from .runtime import SWITCHES as _SW
-
-        if short and layer.index in self.cache.short and _SW.get("short_kv") == "on":
+        if use_short_bypass:
             # Replicated short-context KV: every rank holds every record below the
             # short capacity, so it attends ITS OWN heads (the owner-absorbed
             # q_local) over all visible keys — the sink folded in kernel — and
             # expands / gates / projects them: no head gather, no LSE merge (the
             # o_proj all-reduce after this layer sums the head shards as before).
-            S = self.cache.short_capacity
             n = int(visible.shape[0])
-            memo = getattr(self, "_short_sel", None) if _SW.get("short_memo") == "on" else None
+            lanes_memo = getattr(self, "_short_sel_lanes", None)
+            if lanes_memo is None:
+                lanes_memo = self._short_sel_lanes = {}
+            cur_lane = lane()
+            memo = lanes_memo.get(cur_lane) if _SW.get("short_memo") == "on" else None
             if memo is not None and memo[0] is visible and memo[1] is token_rows:
                 # c8 L8: this forward's selection (identical in every layer), built once
                 sel, cnt = memo[2], memo[3]
@@ -2094,22 +2224,23 @@ class Hy4Decoder:
                     if _SW.get("short_memo") == "on":
                         # its own tensors (an owner buffer may be rewritten by another path)
                         sel, cnt = fill, counts[:n].clone()
-                        self._short_sel = (visible, token_rows, sel, cnt)
+                        lanes_memo[cur_lane] = (visible, token_rows, sel, cnt)
             self._dfly_record_selection(layer.index, token_rows, sel, cnt,
                                         base=token_rows.reshape(-1).long() * S, is_global=True)
-            with TIMER.phase("attn.sparse_mla"):
-                attended = attn.attend(q_local, self.cache.short_latents(layer.index), sel,
-                                       cnt, fold_sink=True, expand=False, call_shape=call_shape)
+            o_pf = _l2_prefetch_fork(attn.weights.o_proj, y.shape[0], programs=16)
+            try:
+                with TIMER.phase("attn.sparse_mla"):
+                    attended = attn.attend(q_local, self.cache.short_latents(layer.index), sel,
+                                           cnt, fold_sink=True, expand=False, call_shape=call_shape)
+            finally:
+                _l2_prefetch_join(o_pf)
             with TIMER.phase("attn.fold_expand_gate"):
                 fused = attn.expand_gate_project(attended.output, y)
                 if fused is not None:
                     return fused
                 out = attn.expand_output(attended.output).to(y.dtype)
                 return attn.gate_and_project(out, y)
-        S = self.cache.short_capacity
-        if (not short and S and visible_max is not None and visible_max <= S
-                and layer.index in self.cache.short and call_shape.is_decode_graph
-                and _SW.get("short_kv") == "on"):
+        if use_short_local:
             # Replicated keys past top-k (context <= the short capacity): the
             # world-1 selection over this row's replicated indexer keys (full
             # layers score, shared layers reuse their owner's picks), then the
@@ -2122,9 +2253,13 @@ class Hy4Decoder:
                                                self.cache.short_key_table(owner), base)
             self._dfly_record_selection(layer.index, token_rows, selected, counts,
                                         base=base, is_global=True)
-            with TIMER.phase("attn.sparse_mla"):
-                attended = attn.attend(q_local, self.cache.short_latents(layer.index), selected,
-                                       counts, fold_sink=True, expand=False, call_shape=call_shape)
+            o_pf = _l2_prefetch_fork(attn.weights.o_proj, y.shape[0], programs=16)
+            try:
+                with TIMER.phase("attn.sparse_mla"):
+                    attended = attn.attend(q_local, self.cache.short_latents(layer.index), selected,
+                                           counts, fold_sink=True, expand=False, call_shape=call_shape)
+            finally:
+                _l2_prefetch_join(o_pf)
             with TIMER.phase("attn.fold_expand_gate"):
                 fused = attn.expand_gate_project(attended.output, y)
                 if fused is not None:
@@ -2252,14 +2387,22 @@ class Hy4Decoder:
             # carries v_head_dim values per head instead of the latent width.
             with TIMER.phase("attn.expand_wire"):
                 values = attn.expand_partials(values)
-        with TIMER.phase("comm.lse_reduce"):
-            out, lse = self.collectives.lse_reduce(
-                values, partial.lse, partials_sink_folded=partial.provenance.sink_folded)
+        o_pf = _l2_prefetch_fork(attn.weights.o_proj, y.shape[0], programs=16)
+        try:
+            with TIMER.phase("comm.lse_reduce"):
+                out, lse = self.collectives.lse_reduce(
+                    values, partial.lse, partials_sink_folded=partial.provenance.sink_folded)
+        finally:
+            _l2_prefetch_join(o_pf)
         PROBE.add("partial", layer.index, partial.output, partial.lse)
         PROBE.add("lse", layer.index, out, lse)
         yield ("comm", "lse")
         WATCH.check("comm.lse_reduce", layer.index, merged=out, merged_lse=lse)
         with TIMER.phase("attn.fold_expand_gate"):
+            if not expanded and _SW.get("sink_expand_fuse") == "on":
+                fused = attn.expand_gate_project(out, y, lse=lse)
+                if fused is not None:
+                    return fused
             out, lse = attn.fold_sink(out, lse)   # the ONE sink fold, after the merge
             if not expanded:
                 fused = attn.expand_gate_project(out, y)   # round 15 (switch expand_gate)

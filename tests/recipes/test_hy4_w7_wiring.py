@@ -497,10 +497,20 @@ def test_scores_only_merge_narrow_offer_is_exact_and_widens_in_lockstep(world):
     periodic = torch.randn(rows, 1000)
     periodic[:, 0::world] += 100.0                          # rank 0 owns the whole top-k
     tied = torch.randint(0, 40, (rows, 1000)).float()       # the cut lands inside a plateau
+    all_equal = torch.zeros(rows, 1000)                     # repetitive prompt: full plateau
     short = torch.randn(rows, 9)                            # fewer keys than topk
-    expected_widen = {"spread": world == 2, "periodic": True, "tied": True, "short": False}
+    # Equal-score ties at the cut do not require widening when world * offer >= topk
+    # because the offered plateaus already carry >= topk keys and are split
+    # deterministically across the offered columns (no repetitive-prompt storm).
+    expected_widen = {
+        "spread": world == 2,
+        "periodic": True,
+        "tied": world == 2,
+        "all_equal": world == 2,
+        "short": False,
+    }
     for name, scores in (("spread", spread), ("periodic", periodic), ("tied", tied),
-                         ("short", short)):
+                         ("all_equal", all_equal), ("short", short)):
         per_rank = [_owned_candidates(scores, world, rank, topk) for rank in range(world)]
         calls = [[] for _ in range(world)]
         got_scores = [[] for _ in range(rows)]

@@ -381,30 +381,30 @@ def _threshold_tensor(thresholds, like):
 
 
 def scores_only_offer_saturated(offers, thresholds):
-    """True when some rank's offer may hide keys at or above the cut.
+    """True when some rank's offer may hide keys strictly above the cut.
 
     A rank's offer is sorted descending, so its LAST offered score bounds every
-    score it did not offer. If that last score is finite and reaches the row's
-    threshold, un-offered keys could clear the cut. The test reads the shared
-    offers only, so every rank computes the same answer and widens together
-    (one host read per exchange).
+    score it did not offer. If that last score is finite and strictly above the
+    row's threshold, un-offered keys could clear the cut. Equal-score ties at
+    the threshold are already handled deterministically across the offered
+    plateaus without widening (preventing repetitive-prompt fallback storms).
     """
     limit = _threshold_tensor(thresholds, offers[0])
     for offer in offers:
         if not offer.shape[1]:
             continue
         last = offer[:, -1].float()
-        if bool((torch.isfinite(last) & (last >= limit)).any()):
+        if bool((torch.isfinite(last) & (last > limit)).any()):
             return True
     return False
 
 
 def check_scores_only_exactness(thresholds, local_offer, candidate_scores):
-    """The exactness guard: the offer must not truncate at the cut.
+    """The exactness guard: the offer must not truncate keys above the cut.
 
     Each rank guards its OWN truncation from its own keys (the wire carries
-    only scores): if its first UN-offered candidate reaches that row's global
-    k-th score, un-offered keys might clear the threshold and the selection
+    only scores): if its first UN-offered candidate exceeds that row's global
+    k-th score, un-offered keys would clear the threshold and the selection
     would not equal the global top-k (the W6 gate-b 2,048-selection equality).
     Raise instead of returning an inexact selection — the fix is a wider offer
     (`local_offer` up to the full width). `-inf` padding past a rank's live
@@ -417,12 +417,12 @@ def check_scores_only_exactness(thresholds, local_offer, candidate_scores):
         return  # everything this rank has was offered
     first_unoffered = candidate_scores[:, int(local_offer)].float()
     limit = _threshold_tensor(thresholds, candidate_scores)
-    truncated = torch.isfinite(first_unoffered) & (first_unoffered >= limit)
+    truncated = torch.isfinite(first_unoffered) & (first_unoffered > limit)
     if bool(truncated.any()):
         row = int(truncated.nonzero()[0])
         raise ValueError(
             f"scores-only offer truncated the selection at row {row}: the first "
-            f"un-offered score {float(first_unoffered[row])} reaches the global k-th score "
+            f"un-offered score {float(first_unoffered[row])} exceeds the global k-th score "
             f"{float(limit[row])}; widen local_offer (up to the full width) — "
             "the selection must equal the global top-k exactly (W6 gate b)")
 
@@ -457,6 +457,13 @@ def select_own_candidates(offers, candidate_scores, candidate_positions, *, topk
     finite = torch.isfinite(values)
     selected = finite & (values > limit)
     plateau = finite & (values == limit)
+    offer_width = int(offers[0].shape[1]) if offers else width
+    if offer_width < width:
+        # Cap plateau selection to offered columns so every rank's `earlier`
+        # count (computed over offers) matches each rank's plateau supply,
+        # preserving exact sum_r count(r) == topk on all-equal score ties.
+        col_idx = torch.arange(width, device=device).unsqueeze(0)
+        plateau = plateau & (col_idx < offer_width)
     # `sync_free` (the overlapped loop): run the plateau fill unconditionally
     # instead of reading the device first — with no plateau the mask is all
     # False and the OR below adds nothing, so the selection is identical.
@@ -531,18 +538,18 @@ def scores_only_selection(offers, candidate_scores, candidate_positions, *, topk
 
 def scores_only_flags(offers, thresholds, local_offer, candidate_scores):
     """Device-side twin of the widen + exactness host reads: one bool tensor,
-    True when some rank's offer is saturated at the cut or this rank's first
-    un-offered key reaches it (the narrow selection might then be inexact).
-    No host read — the overlapped loop checks it after the loop."""
+    True when some rank's offer is saturated strictly above the cut or this
+    rank's first un-offered key exceeds it (the narrow selection might then be
+    inexact). No host read — the overlapped loop checks it after the loop."""
     limit = _threshold_tensor(thresholds, offers[0])
     flag = torch.zeros((), dtype=torch.bool, device=limit.device)
     for offer in offers:
         if offer.shape[1]:
             last = offer[:, -1].float()
-            flag = flag | (torch.isfinite(last) & (last >= limit)).any()
+            flag = flag | (torch.isfinite(last) & (last > limit)).any()
     if local_offer is not None and candidate_scores.shape[1] > int(local_offer):
         first = candidate_scores[:, int(local_offer)].float()
-        flag = flag | (torch.isfinite(first) & (first >= limit)).any()
+        flag = flag | (torch.isfinite(first) & (first > limit)).any()
     return flag
 
 
@@ -592,7 +599,7 @@ def scores_only_merge(exchange, candidate_scores, candidate_positions, *, topk, 
     check_scores_only_exactness(thresholds, None if offer == width else offer, candidate_scores)
     return select_own_candidates(
         offers, candidate_scores, candidate_positions, topk=topk, world=world, rank=rank,
-        local_offer=local_offer, thresholds=thresholds, aboves=aboves)
+        local_offer=None if offer == width else offer, thresholds=thresholds, aboves=aboves)
 
 
 # --------------------------------------------------------------------------
@@ -1229,6 +1236,70 @@ class CeExchange:
         self._drain()
         return out, out_lse_rows
 
+    def _lse_relay_bf16_fused(self, partials, lses):
+        """Exact BF16 LSE relay with in-switch and final pair merges fused into
+        two Triton kernels (`lse_switch_merge_bf16` + `lse_final_merge_bf16`).
+        Zero quantization, zero local staging copies, bit-identical to the
+        unfused BF16 relay."""
+        from .fused_ops import lse_final_merge_bf16, lse_switch_merge_bf16
+
+        rows, heads, width = (int(v) for v in partials.shape)
+        head_major = partials.permute(1, 0, 2)
+        if not head_major.is_contiguous():
+            head_major = head_major.contiguous()
+        lse_major = lses.float().t().contiguous()
+        hpr, me = self.hpr, self.rank
+        part_bytes, lse_bytes = hpr * rows * width * 2, hpr * rows * 4
+        partner = self.partner
+        if partner is None:
+            raise RuntimeError("the LSE relay needs two islands")
+
+        def block(owner, offset):
+            return ((offset, head_major[owner * hpr].data_ptr(), part_bytes),
+                    (offset + self.lse_part, lse_major[owner * hpr].data_ptr(), lse_bytes))
+
+        bank = self._bank("lse")
+        self._start()
+        for dest in self.local:
+            other = relay_partner(dest, self.world, len(self.local) + 1)
+            copies = (*block(dest, self._lse_offset(bank, 0, me)),
+                      *block(other, self._lse_offset(bank, 1, me)))
+            self._send_block(self._local_stream, dest, copies, (me,), "lse", ("lse1", dest))
+        first0 = self.lse_base + (bank * 2 + 0) * self.world * self.lse_slot
+        first1 = self.lse_base + (bank * 2 + 1) * self.world * self.lse_slot
+        half0 = self._memory[first0:first0 + self.world * self.lse_slot].view(torch.int8)
+        half1 = self._memory[first1:first1 + self.world * self.lse_slot].view(torch.int8)
+        self._await_all("lse", self.local)
+        mine = torch.empty((hpr, rows, width), dtype=torch.float32, device=self.device)
+        mine_lse = torch.empty((hpr, rows), dtype=torch.float32, device=self.device)
+        out4 = torch.empty((hpr, rows, width), dtype=torch.bfloat16, device=self.device)
+        out4_lse = torch.empty((hpr, rows), dtype=torch.float32, device=self.device)
+        lse_switch_merge_bf16(head_major, lse_major, half0, half1,
+                              rows=rows, hpr=hpr, width=width,
+                              lse_part=self.lse_part, slot_stride=self.lse_slot,
+                              switch_ranks=tuple(sorted((me, *self.local))),
+                              me=me, partner=partner,
+                              mine=mine, mine_lse=mine_lse,
+                              out4=out4, out4_lse=out4_lse)
+        main = torch.cuda.current_stream()
+        merged = self._event("lse-merged")
+        merged.record(main)
+        self._cross_stream.wait_event(merged)
+        base = self._lse_offset(bank, 0, me)
+        self._send_block(self._cross_stream, partner,
+                         ((base, out4.data_ptr(), part_bytes),
+                          (base + self.lse_part, out4_lse.data_ptr(), lse_bytes)),
+                         (me,), "lse", ("lse2", partner))
+        self._await("lse", partner)
+        out = torch.empty((rows, hpr, width), dtype=partials.dtype, device=self.device)
+        out_lse_rows = torch.empty((rows, hpr), dtype=torch.float32, device=self.device)
+        lse_final_merge_bf16(mine, mine_lse, half0,
+                             rows=rows, hpr=hpr, width=width,
+                             lse_part=self.lse_part, slot_stride=self.lse_slot,
+                             partner=partner, out=out, out_lse=out_lse_rows)
+        self._drain()
+        return out, out_lse_rows
+
     def lse_reduce_scatter(self, partials, lses, *, relay=False):
         """`[rows, heads, width]` partials + `[rows, heads]` base-2 LSE over
         ALL heads -> this rank's merged head shard `(out, lse)`."""
@@ -1236,6 +1307,8 @@ class CeExchange:
             if self._lse_fuse():
                 return self._lse_relay_int8_fused(partials, lses)
             return self._lse_relay_int8(partials, lses)
+        if relay and self._lse_fuse():
+            return self._lse_relay_bf16_fused(partials, lses)
         rows, heads, width = (int(v) for v in partials.shape)
         head_major = partials.permute(1, 0, 2)
         if not head_major.is_contiguous():
@@ -1439,16 +1512,15 @@ class CeExchange:
 
     @property
     def gather_head_major(self):
-        """Option 1 (PERF-PLAN.md Step 3): the INT8 wire's gather returns
-        head-major `[heads, rows, width]` (the BF16 wire stays row-major)."""
-        return self._wire_int8()
+        """Option 1 (PERF-PLAN.md Step 3): head-major `[heads, rows, width]` on
+        the INT8 wire and on the fused exact-BF16 path (zero-copy local absorb)."""
+        return self._wire_int8() or self._lse_fuse()
 
     def all_gather_heads(self, local, *, relay=False):
         """`[rows, heads // world, width]` -> rank-major heads.
 
-        INT8 wire (Option 1): contiguous head-major `[heads, rows, width]`;
-        BF16 wire: row-major `[rows, heads, width]`. `gather_head_major` says
-        which one a caller is looking at."""
+        Head-major `[heads, rows, width]` when `gather_head_major` is True,
+        row-major `[rows, heads, width]` otherwise."""
         if self._wire_int8():
             return self._all_gather_heads_int8(local, relay=relay)
         rows, hpr, width = (int(v) for v in local.shape)
@@ -1480,11 +1552,20 @@ class CeExchange:
             for dest in self.local:
                 self._send_block(self._local_stream, dest, forward, (partner,), "gather",
                                  ("g-fwd", dest))
-        slots = self._memory[offset(0):offset(0) + self.world * self.gather_slot]
-        received = slots.view(self.world, self.gather_slot)[:, :nbytes] \
-            .view(torch.bfloat16).view(self.world, rows, hpr, width)
-        received[me].copy_(source)
+        slots = self._memory[offset(0):offset(0) + self.world * self.gather_slot] \
+            .view(self.world, self.gather_slot)
+        slots[me, :nbytes].view(torch.bfloat16).view(rows, hpr, width).copy_(source)
         self._await_all("gather", (*self.cross, *self.local))
+        if self._lse_fuse():
+            from .fused_ops import copy_slots_bf16_head_major
+
+            out = torch.empty((self.world * hpr, rows, width), dtype=torch.bfloat16,
+                              device=self.device)
+            copy_slots_bf16_head_major(slots, self._all_sources, rows * hpr, width, out,
+                                       hpr=hpr, rows=rows)
+            self._drain()
+            return out
+        received = slots[:, :nbytes].view(torch.bfloat16).view(self.world, rows, hpr, width)
         gathered = received.permute(1, 0, 2, 3).reshape(rows, self.world * hpr, width)
         self._drain()
         return gathered

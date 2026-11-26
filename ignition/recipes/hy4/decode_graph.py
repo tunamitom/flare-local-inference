@@ -185,7 +185,7 @@ class DecodeGraphs:
             return ("cp", 0)
         return width
 
-    def _geo(self, regime, width, *, rows=None, row=None, count=1):
+    def _geo(self, regime, width, *, rows=None, row=None, count=1, skip_short=False):
         """The captured step's host-known geometry and `visible_max` in its regime
         (`visible_max` steers the attention: <= top-k bypass, <= S local, else cp)."""
         S = self.short_cap()
@@ -195,15 +195,16 @@ class DecodeGraphs:
             owned, vmax, scale = 1, self.topk, self.local_capacity
         else:
             owned, vmax, scale = max(width, 1), max(self.topk, S) + 1, self.local_capacity
+        ss = bool(skip_short and S and regime == "cp")
         if rows is not None:
             bases = rows * scale if regime == "local" else self.cache.row_base_dev[rows]
-            return {"owned_max": owned, "base": None, "bases": bases}, vmax
+            return {"owned_max": owned, "base": None, "bases": bases, "skip_short": ss}, vmax
         if regime == "local":
-            return {"owned_max": owned, "base": row * scale}, vmax
+            return {"owned_max": owned, "base": row * scale, "skip_short": False}, vmax
         # c8 L6b: the row's extent base read on device (a relocated row's captured
         # graphs follow it), one per query row
         bases = self.cache.row_base_dev[row].reshape(1).expand(count).contiguous()
-        return {"owned_max": owned, "base": None, "bases": bases}, vmax
+        return {"owned_max": owned, "base": None, "bases": bases, "skip_short": ss}, vmax
 
     # -- the step body (eager or under capture) -------------------------
     def _stage(self, token_ids, row, start):
@@ -226,7 +227,8 @@ class DecodeGraphs:
         d.cache.begin_forward_static(token_rows, positions, slot=self._args[1:2],
                                      safe=self._args[2:3])
         regime = regime or ("bypass" if width == 0 else "cp")
-        geometry, visible_max = self._geo(regime, width, row=row, count=1)
+        geometry, visible_max = self._geo(regime, width, row=row, count=1,
+                                          skip_short=(regime == "cp"))
         deferred = getattr(d.collectives, "deferred_checks", None)
         if deferred is not None:
             deferred.clear()
@@ -270,7 +272,8 @@ class DecodeGraphs:
         self._tail_start.copy_(self._tail_host, non_blocking=True)
         return buf
 
-    def _body_tail(self, row, call_shape, width, tokens, need_logits, need_hidden=False):
+    def _body_tail(self, row, call_shape, width, tokens, need_logits, need_hidden=False,
+                   regime="cp", skip_short=False):
         from .lanes import use_lane
 
         d = self.decoder
@@ -289,13 +292,23 @@ class DecodeGraphs:
         slots = self.cache.base_of(row) + torch.div(start + first, self.world,
                                                     rounding_mode="floor") + j
         d.cache.begin_forward_device(token_rows, positions, kept, slots)
-        geometry = {"owned_max": max(width, 1), "base": self.cache.base_of(row)}
+        S = self.short_cap()
+        if regime == "bypass":
+            geometry = {"owned_max": 1, "base": self.cache.base_of(row), "skip_short": False}
+            visible_max = self.topk
+        elif regime == "local":
+            geometry = {"owned_max": width, "base": int(row) * S, "skip_short": False}
+            visible_max = width
+        else:
+            geometry = {"owned_max": max(width, 1), "base": self.cache.base_of(row),
+                        "skip_short": bool(skip_short and S)}
+            visible_max = None
         deferred = getattr(d.collectives, "deferred_checks", None)
         if deferred is not None:
             deferred.clear()
         with use_lane(0, overlap=False, geometry=geometry, sync_free=True):
             out = d._layers_and_head(
-                tokens, rows, positions, token_rows, visible, None, state=None,
+                tokens, rows, positions, token_rows, visible, visible_max, state=None,
                 return_hidden=need_hidden, call_shape=call_shape,
                 logits_rows="all" if need_logits else "none", gather=False)
         flags = list(deferred) if deferred else []
@@ -316,19 +329,31 @@ class DecodeGraphs:
         or None, deferred flag)` — captured per (T, indexer width bucket);
         `need_hidden`: `(logits, post-norm hidden [1, T, H], pre-norm hidden,
         flag)` (graph-pool tensors: read them before the next replay)."""
+        from .runtime import SWITCHES
+
         count = int(token_ids.shape[1])
-        width = min(self.index_width(start + count), self.cache.cap_of(row))
+        end = start + count
+        S = self.short_cap()
+        prefill_short = bool(S and SWITCHES.get("prefill_short_kv") == "on")
+        if prefill_short and end <= self.topk:
+            regime, width = "bypass", 0
+        elif prefill_short and end <= S:
+            regime, width = "local", S
+        else:
+            regime, width = "cp", min(self.index_width(end), self.cache.cap_of(row))
+        no_short = bool(S and start >= S)
         # c8 L6b: the tail graphs bake the row's base (> 64 query rows: no per-row
         # base indexer) — a relocated row captures its tails anew
-        key = ("tail", int(row), count, width, call_shape.name, bool(need_logits),
-               self.cache.base_of(row))
+        key = ("tail", int(row), count, self.wkey(regime, width), call_shape.name,
+               bool(need_logits), self.cache.base_of(row), no_short)
         if need_hidden:
             key = key + ("hidden",)
         tokens = self._stage_tail(token_ids, start)
         entry = self.graphs.get(key)
 
         def body():
-            return self._body_tail(row, call_shape, width, tokens, need_logits, need_hidden)
+            return self._body_tail(row, call_shape, width, tokens, need_logits, need_hidden,
+                                   regime=regime, skip_short=no_short)
 
         if entry is None:
             out = body()
@@ -505,7 +530,8 @@ class DecodeGraphs:
         args = entry["args"]
         return args[1:1 + per], args[1 + per:1 + 2 * per], args[1 + 2 * per:1 + 3 * per]
 
-    def _body_verify(self, row, call_shape, width, count, sample=False, filtered=False, regime="cp"):
+    def _body_verify(self, row, call_shape, width, count, sample=False, filtered=False, regime="cp",
+                     skip_short=False):
         from .lanes import use_lane
 
         d = self.decoder
@@ -516,7 +542,8 @@ class DecodeGraphs:
         visible = positions + 1
         kept, slot, safe = self._spec_slots(entry)
         d.cache.begin_forward_static(token_rows, positions, slot=slot, safe=safe, kept=kept)
-        geometry, visible_max = self._geo(regime, width, row=row, count=count)
+        geometry, visible_max = self._geo(regime, width, row=row, count=count,
+                                          skip_short=skip_short)
         visible_max = visible_max if call_shape.is_decode_graph else None
         deferred = getattr(d.collectives, "deferred_checks", None)
         if deferred is not None:
@@ -547,7 +574,8 @@ class DecodeGraphs:
                 greedy = d.greedy_tokens(logits.reshape(count, -1))
         return self._emit(entry, greedy, normed.reshape(count, -1), self._flag(deferred))
 
-    def _body_draft(self, row, call_shape, width, count, sample=False, filtered=False, regime="cp"):
+    def _body_draft(self, row, call_shape, width, count, sample=False, filtered=False, regime="cp",
+                    skip_short=False):
         from .lanes import use_lane
 
         d = self.decoder
@@ -555,7 +583,8 @@ class DecodeGraphs:
         tokens, rows = self._spec_rows(entry["tokens"], row, call_shape, count)
         hidden_in = entry["hidden"]
         positions = entry["args"][0:1] + torch.arange(count, dtype=torch.long, device=self.device)
-        geometry, visible_max = self._geo(regime, width, row=row, count=count)
+        geometry, visible_max = self._geo(regime, width, row=row, count=count,
+                                          skip_short=skip_short)
         visible_max = visible_max if call_shape.is_decode_graph else None
         deferred = getattr(d.collectives, "deferred_checks", None)
         if deferred is not None:
@@ -613,7 +642,10 @@ class DecodeGraphs:
         Captured per (kind, T, indexer width bucket); the first call runs
         eagerly through the same body."""
         regime, width = self.spec_width(start, count, call_shape)
+        no_short = bool(self.short_cap() and start >= self.short_cap())
         key = (kind, int(row), int(count), self.wkey(regime, width), call_shape.name)
+        if no_short:
+            key = key + ("no_short",)
         filtered = bool(sample and filtered)
         if sample:
             key = key + (("sample", "filtered") if filtered else ("sample",))
@@ -623,9 +655,10 @@ class DecodeGraphs:
         body = self._body_verify if kind == "verify" else self._body_draft
         graph = self.graphs.get(key)
         if graph is None:
-            out = body(row, call_shape, width, count, sample, filtered, regime)
+            out = body(row, call_shape, width, count, sample, filtered, regime, no_short)
             self.eager_steps += 1
-            self._capture(key, lambda: body(row, call_shape, width, count, sample, filtered, regime))
+            self._capture(key, lambda: body(row, call_shape, width, count, sample, filtered,
+                                            regime, no_short))
             return out
         graph, outputs, _ = graph
         self.graphs.move_to_end(key)
@@ -667,7 +700,8 @@ class DecodeGraphs:
             entry["out_q"] = torch.zeros((k, vocab), dtype=torch.float32, device=self.device)
         return entry
 
-    def _body_dfly_draft(self, row, call_shape, count, sample=False, filtered=False, regime="cp"):
+    def _body_dfly_draft(self, row, call_shape, count, sample=False, filtered=False, regime="cp",
+                         skip_short=False):
         from .lanes import use_lane
 
         d = self.decoder
@@ -678,7 +712,8 @@ class DecodeGraphs:
         bypass_short = (regime == "bypass" and self.short_cap() > 0)
         bypass_cp = (regime == "bypass" and not bypass_short)
         top_k, top_p = self.spec_filter_params() if (sample and filtered) else (None, None)
-        with use_lane(0, overlap=False, geometry=None, sync_free=True), w8_decode_scope():
+        geo = {"skip_short": True} if (skip_short and self.short_cap() > 0) else None
+        with use_lane(0, overlap=False, geometry=geo, sync_free=True), w8_decode_scope():
             drafts, _ = d.dfly_draft(
                 entry["bonus"], entry["hidden"],
                 request_rows=rows_1, k=k, anchors=anchor,
@@ -701,8 +736,11 @@ class DecodeGraphs:
         """
         regime, _ = self.spec_width(start, count, call_shape)
         eff = "bypass" if regime == "bypass" else "cp"
+        no_short = bool(self.short_cap() and start >= self.short_cap())
         filtered = bool(sample and filtered)
         key = ("dfly_draft", int(row), int(count), eff, call_shape.name)
+        if no_short:
+            key = key + ("no_short",)
         if sample:
             key = key + (("sample", "filtered") if filtered else ("sample",))
             self.dfly_sample_state(count)
@@ -710,10 +748,10 @@ class DecodeGraphs:
         self._stage_spec(entry, row, start, count)
         cached = self.graphs.get(key)
         if cached is None:
-            out = self._body_dfly_draft(row, call_shape, count, sample, filtered, eff)
+            out = self._body_dfly_draft(row, call_shape, count, sample, filtered, eff, no_short)
             self.eager_steps += 1
             self._capture(key, lambda: self._body_dfly_draft(
-                row, call_shape, count, sample, filtered, eff))
+                row, call_shape, count, sample, filtered, eff, no_short))
             return out
         graph, drafts_out, flag = cached
         self.graphs.move_to_end(key)
@@ -823,7 +861,8 @@ class DecodeGraphs:
         visible = positions + 1
         d.cache.begin_forward_static(token_rows, positions, slot=slot, safe=safe,
                                      kept=entry["kept"], kept_identity=_kept_rows())
-        geometry, visible_max = self._geo(*rw, rows=rows)
+        regime, width, no_short = rw
+        geometry, visible_max = self._geo(regime, width, rows=rows, skip_short=no_short)
         deferred = getattr(d.collectives, "deferred_checks", None)
         if deferred is not None:
             deferred.clear()
@@ -869,6 +908,7 @@ class DecodeGraphs:
                     and int(start) // self.world < self.cache.cap_of(int(row))):
                 raise ValueError(
                     f"a batched step's position {int(start)} lies outside row {int(row)}")
+        orig_starts = starts
         if size > count:
             if pad is None:
                 if pad_rows:
@@ -891,8 +931,14 @@ class DecodeGraphs:
             tokens = list(tokens) + [0] * (size - count)
         end = max(int(s) for s in starts) + 1
         regime, width = self.regime(end, call_shape)
-        key = ("batch", size, self.wkey(regime, width), call_shape.name) + (("sample",) if sample else ())
-        return size, tokens, rows, starts, (regime, width), key
+        S = self.short_cap()
+        no_short = bool(S and regime == "cp" and all(int(s) >= S for s in orig_starts))
+        key = ("batch", size, self.wkey(regime, width), call_shape.name)
+        if no_short:
+            key = key + ("no_short",)
+        if sample:
+            key = key + ("sample",)
+        return size, tokens, rows, starts, (regime, width, no_short), key
 
     def batch_cached(self, rows, starts, *, call_shape, pad=None, sample=False):
         """Whether this step's graph is captured (no eager first call): an eager

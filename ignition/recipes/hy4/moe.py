@@ -77,8 +77,14 @@ class DenseMlpWeights:
     gate_proj: torch.Tensor  # [inter_local, hidden]
     up_proj: torch.Tensor    # [inter_local, hidden]
     down_proj: torch.Tensor  # [hidden, inter_local]
+    gate_up_proj: torch.Tensor | None = None  # optional packed [2 * inter_local, hidden]
 
     def forward(self, x):
+        if self.gate_up_proj is not None:
+            inter = int(self.gate_proj.shape[0])
+            gu = x @ self.gate_up_proj.T
+            gate, up = gu[..., :inter], gu[..., inter:]
+            return (torch.nn.functional.silu(gate) * up) @ self.down_proj.T
         return (torch.nn.functional.silu(x @ self.gate_proj.T) * (x @ self.up_proj.T)) @ self.down_proj.T
 
 
@@ -795,6 +801,18 @@ def wire_decode_ops(routed, *, tokens, env, alt_env=None, arena=None):
                 _os.environ[key] = value
 
 
+_SHARED_OVERLAP_HANDLES: dict = {}
+
+
+def _shared_overlap_handles(device):
+    key = torch.device(device)
+    pair = _SHARED_OVERLAP_HANDLES.get(key)
+    if pair is None:
+        pair = (torch.cuda.Stream(device=key), torch.cuda.Event())
+        _SHARED_OVERLAP_HANDLES[key] = pair
+    return pair
+
+
 @dataclass
 class MoEBlock:
     """One sparse layer's MoE: router + routed experts + shared expert."""
@@ -917,13 +935,15 @@ class MoEBlock:
                 r0, r1 = packed.slices["router"]
                 g0, g1 = packed.slices["shared_gate"]
                 u0, u1 = packed.slices["shared_up"]
-                if r1 == g0 and g1 == u0 and in_decode_scope(x) and x.dtype == torch.bfloat16:
+                from .runtime import SWITCHES as _MOE_SW
+
+                if (r1 == g0 and g1 == u0 and in_decode_scope(x, max_rows=32)
+                        and x.dtype == torch.bfloat16 and _MOE_SW.get("router_mm") == "bf16"):
                     # consult18 P8: decode-family rows run router + shared gate + up
                     # as ONE cuBLAS GEMM with FP32 output over the adjacent packed
                     # rows (BF16 checkpoint values; the FP32 router is their upcast):
-                    # FP32 router math, summation order aside (19,712 real routing
-                    # decisions identical, weights within 4.8e-7); 3.84 us vs the
-                    # FP32 GEMV's 7.48 + the gate/up GEMM's 3.09 at one row.
+                    # enabled only when router_mm == "bf16" so router_mm == "f32"
+                    # keeps identical FP32 router math across prefill and decode.
                     fold = torch.mm(x, packed.packed[r0:u1].T, out_dtype=torch.float32)
                     from .attention import diet
 
@@ -939,7 +959,7 @@ class MoEBlock:
                         logits = fold[:, :r1 - r0].contiguous()
                         gate_up = fold[:, r1 - r0:].to(x.dtype)
                         shared_gate, shared_up = gate_up[:, :g1 - g0], gate_up[:, g1 - g0:]
-                elif g1 == u0 and in_decode_scope(x):
+                elif g1 == u0 and in_decode_scope(x, max_rows=32):
                     # consult18 P7: decode-family rows run shared gate + up as ONE
                     # GEMM over the adjacent packed rows (cuBLAS picks a slow
                     # kernel for each 256-row slice at one row: 8.7 vs 3.1 us).
@@ -960,8 +980,12 @@ class MoEBlock:
                             logits = torch.mm(x, packed.rows("router").T, out_dtype=torch.float32)
                     if logits is None:
                         logits = x.float() @ self._router_f32_t(packed)
-                    shared_gate = x @ packed.rows("shared_gate").T
-                    shared_up = x @ packed.rows("shared_up").T
+                    if g1 == u0 and x.is_cuda:
+                        gate_up = x @ packed.packed[g0:u1].T
+                        shared_gate, shared_up = gate_up[:, :g1 - g0], gate_up[:, g1 - g0:]
+                    else:
+                        shared_gate = x @ packed.rows("shared_gate").T
+                        shared_up = x @ packed.rows("shared_up").T
                 _, topk_weights, topk_indices = self._route_from_logits(logits, ids_dtype=route_ids)
         else:
             shared_gate = shared_up = None
@@ -975,14 +999,10 @@ class MoEBlock:
         overlap = bool(overlap_shared) and self.device.type == "cuda"
         self.overlap_applied = bool(overlap_shared)
         if overlap:
-            # W29: the phase's entry/exit synchronisation serialises the two
-            # streams while profiling (the documented caveat — it hides
-            # overlap); with the timer off this branch is the exact old code.
-            side = getattr(self, "_shared_stream", None)
-            if side is None:
-                side = torch.cuda.Stream()
-                self._shared_stream = side
-            joined = torch.cuda.Event()
+            # Share one auxiliary stream and one reusable join event per device
+            # across all MoE layers instead of allocating 77 streams and dynamic
+            # Event objects on every decode call.
+            side, joined = _shared_overlap_handles(self.device)
             main = torch.cuda.current_stream()
             with TIMER.phase("moe.route_shared"):
                 # consult18 stage 0: the side stream must not start before the

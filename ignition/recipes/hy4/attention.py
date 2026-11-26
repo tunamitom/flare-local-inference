@@ -285,6 +285,7 @@ class Hy4LayerAttention:
         c = self.config.text
         self._active_call_shape = None
         self._packed_gates = {}
+        self._wk_raw_lanes = {}
         self.hidden = self.config.hidden
         self.heads = self.weights.heads
         self.qk_nope = c["qk_nope_head_dim"]
@@ -365,10 +366,17 @@ class Hy4LayerAttention:
               else None)
         if w8 is None and isinstance(packed.packed, Int8Weight):
             w8 = packed.packed
-        if w8 is not None:
-            # consult18 P6: INT8 storage — ONE GEMM over every packed row (the
-            # bitwise-per-slice contract is moot once quantized), then split.
-            full = w8.linear(x)
+        use_bf16_pack = (
+            w8 is None and x.is_cuda and x.dtype == torch.bfloat16
+            and isinstance(packed.packed, torch.Tensor)
+            and packed.packed.dtype == torch.bfloat16
+            and diet("bf16_pack_fuse")
+        )
+        if w8 is not None or use_bf16_pack:
+            # One GEMM over every packed row (INT8 when w8 is active, exact
+            # BF16 when bf16_pack_fuse is on), then split into row-strided views.
+            full = (w8.linear(x) if w8 is not None
+                    else torch.mm(x.reshape(-1, x.shape[-1]), packed.packed.T))
 
             views = x.is_cuda and diet("diet2")
 
@@ -379,7 +387,12 @@ class Hy4LayerAttention:
                 return full[:, first:last] if views else full[:, first:last].contiguous()
 
             q_a_raw, kv_raw, gate_raw = cols("q_a_proj"), cols("kv_a_proj"), cols("linear_gate")
-            self._wk_raw = (x, cols("indexer_wk")) if "indexer_wk" in packed.slices else None
+            if with_index_keys and "indexer_wk" in packed.slices:
+                from .lanes import lane
+
+                if getattr(self, "_wk_raw_lanes", None) is None:
+                    self._wk_raw_lanes = {}
+                self._wk_raw_lanes[lane()] = (x.data_ptr(), cols("indexer_wk"))
         else:
             q_a_raw = x @ packed.rows("q_a_proj").T
             kv_raw = x @ packed.rows("kv_a_proj").T
@@ -396,8 +409,8 @@ class Hy4LayerAttention:
             q = apply_interleaved_rope(q, positions, rope_dim=self.qk_rope, theta=self.rope_theta)
         kv_pass, k_rot = kv_raw[:, :self.kv_lora], kv_raw[:, self.kv_lora:]
         latent = None
-        if glue and diet("diet3") and diet("rms_tree"):
-            # round 15: the latent row (tree RMSNorm + rope) in one launch
+        if glue and diet("diet3") and (diet("rms_tree") or diet("rms_rows")):
+            # round 15 + RO=1: latent row (RMSNorm + interleaved RoPE) in one launch
             from .fused_ops import latent_prep
 
             latent = latent_prep(kv_raw, w.kv_a_norm, self.config.text["rms_norm_eps"], positions,
@@ -687,7 +700,7 @@ class Hy4LayerAttention:
             # RoPE) — the record `concat_and_cache_glm_next_mla` writes.
             kv_dtype=torch.uint8, model_type=sparse_mla.ModelType.GLM_NSA,
             cache_record_bytes=self.kv_lora + self.qk_rope + 80,
-            mode=shape.mla_mode, return_lse=True, lse_scale="base2",
+            mode=shape.mla_mode, return_lse=not bool(has_sink), lse_scale="base2",
             # `sparse_mla.bind` requires the sink's presence at bind time to
             # match the caps: the world-1 variant folds it in kernel, the CP
             # partial (D2/D6) binds without it and folds once post-merge.
@@ -734,15 +747,23 @@ class Hy4LayerAttention:
             raise ValueError("shared layers prepare no index keys")
         # The packed same-input weight supplies `wk` when present (same rows,
         # bitwise the same GEMM); the loose tensor otherwise.
-        stash = getattr(self, "_wk_raw", None)
-        if stash is not None and stash[0] is x:
-            # consult18 P6: the decode-scope INT8 pack GEMM already projected wk
-            k_raw = stash[1]
-            self._wk_raw = None
+        from .lanes import lane
+
+        lane_stashes = getattr(self, "_wk_raw_lanes", None)
+        stashed = lane_stashes.get(lane()) if lane_stashes is not None else None
+        if stashed is not None and stashed[0] == x.data_ptr():
+            k_raw = stashed[1]
+            lane_stashes[lane()] = None
         else:
-            packed = self.weights.packed_input
-            wk = iw.wk if packed is None else packed.rows("indexer_wk")
-            k_raw = x @ wk.T
+            stash = getattr(self, "_wk_raw", None)
+            if stash is not None and stash[0] is x:
+                # consult18 P6: the decode-scope INT8 pack GEMM already projected wk
+                k_raw = stash[1]
+                self._wk_raw = None
+            else:
+                packed = self.weights.packed_input
+                wk = iw.wk if packed is None else packed.rows("indexer_wk")
+                k_raw = x @ wk.T
         if k_raw.is_cuda and diet("diet3") and _fused_norm_rope():
             # round 15: .float(), the LayerNorm (ATen's own mean / Welford trees)
             # and the rope in one launch for the decode family's few rows
@@ -881,15 +902,6 @@ class Hy4LayerAttention:
         c = self.config.text
         n_heads, head_dim = iw.heads, iw.head_dim
         q = (q_resid @ iw.wq_b.T).view(-1, n_heads, head_dim)
-        if q.is_cuda and q.dtype == torch.bfloat16 and diet("diet2") and _fused_norm_rope():
-            # round 15: the rope stores its BF16-rounded result as FP32 (= rope, then .float())
-            from .fused_ops import rope_interleaved
-
-            q = rope_interleaved(q, positions, rope_dim=c["qk_rope_head_dim"], theta=self.rope_theta,
-                                 out=torch.empty(q.shape, dtype=torch.float32, device=q.device))
-        else:
-            q = apply_interleaved_rope(q, positions, rope_dim=c["qk_rope_head_dim"],
-                                       theta=self.rope_theta)
         # Owned live keys per query token (world 1: every position is owned).
         def owned_of():
             return torch.div((visible.long() - rank).clamp_min(0) + world - 1, world,
@@ -898,6 +910,7 @@ class Hy4LayerAttention:
         owned = (forward_memo(visible, ("owned", world, rank), owned_of)
                  if visible.is_cuda and diet("diet_index") else owned_of())
         from .lanes import geometry
+        from .runtime import SWITCHES
 
         known = geometry()      # an overlapped half: one row, sized on the host
         if known is not None:
@@ -905,11 +918,29 @@ class Hy4LayerAttention:
         else:
             width = int(owned.max()) if owned.numel() else 0
         rows = int(q.shape[0])
-        q = q.float()
         trim = q.is_cuda and diet("diet_index")
         bases = known.get("bases") if known is not None else None
-        if (trim and known is not None and width and diet("index_fuse")
-                and SWITCHES_get("index_scores") != "bf16"):
+        want_small = (trim and known is not None and width and rows <= 64
+                      and diet("index_fuse") and SWITCHES.get("index_scores") != "bf16")
+        want_prefill = (trim and known is not None and width and rows > 64
+                        and bases is None and diet("prefill_index_fuse")
+                        and SWITCHES.get("index_scores") != "bf16")
+        if q.is_cuda and q.dtype == torch.bfloat16 and diet("diet2") and _fused_norm_rope():
+            from .fused_ops import rope_interleaved
+
+            if want_small or want_prefill:
+                # Fused scorers consume BF16 queries directly — skip the FP32 alloc/cast.
+                q = rope_interleaved(q, positions, rope_dim=c["qk_rope_head_dim"],
+                                     theta=self.rope_theta)
+            else:
+                # round 15: the rope stores its BF16-rounded result as FP32 (= rope, then .float())
+                q = rope_interleaved(q, positions, rope_dim=c["qk_rope_head_dim"],
+                                     theta=self.rope_theta,
+                                     out=torch.empty(q.shape, dtype=torch.float32, device=q.device))
+        else:
+            q = apply_interleaved_rope(q, positions, rope_dim=c["qk_rope_head_dim"],
+                                       theta=self.rope_theta)
+        if want_small:
             # round 16 (numerics class): weights + scores + relu + head sum + mask
             # in two launches straight from the BF16 key segment
             from .fused_ops import index_scores_fused
@@ -925,6 +956,15 @@ class Hy4LayerAttention:
                                            scale_b=head_dim ** -0.5)
             if fused is not None:
                 return fused
+        elif want_prefill:
+            from .fused_ops import index_scores_prefill_fused
+
+            fused = index_scores_prefill_fused(q, x, iw.weights_proj, key_table[int(known["base"]):],
+                                               owned, width=width, scale_a=n_heads ** -0.5,
+                                               scale_b=head_dim ** -0.5)
+            if fused is not None:
+                return fused
+        q = q.float()
         if bases is not None:
             raise RuntimeError("batched decode needs the fused indexer (rows <= 8, diet index_fuse)")
         weights = (x.float() @ iw.weights_proj.float().T) * (n_heads ** -0.5) * (head_dim ** -0.5)
@@ -1121,7 +1161,7 @@ class Hy4LayerAttention:
                 head_dim=self.kv_lora + self.qk_rope, v_head_dim=self.kv_lora,
                 kv_dtype=torch.uint8, model_type=sparse_mla.ModelType.GLM_NSA,
                 cache_record_bytes=record_bytes,
-                mode="decode", return_lse=True, lse_scale="base2",
+                mode="decode", return_lse=not bool(sink_bound), lse_scale="base2",
                 has_attention_sink=bool(sink_bound))
             plan = sparse_mla.plan(caps)
             self._mla = plan
@@ -1160,7 +1200,7 @@ class Hy4LayerAttention:
                                   selected_lengths=counts,
                                   attention_sink=self.weights.sink if sink_bound else None)
         result = sparse_mla.run(binding)
-        output, lse = result
+        output, lse = result if isinstance(result, tuple) else (result, None)
         return output, lse, binding
 
     @staticmethod
@@ -1197,11 +1237,12 @@ class Hy4LayerAttention:
             return stashed[1]
         return None
 
-    def expand_gate_project(self, out, x):
+    def expand_gate_project(self, out, x, *, lse=None):
         """round 15 (`expand_gate`, numerics class): `gate_and_project(
         expand_output(out).to(x.dtype), x)` with the expansion and the gate in one
         launch (fused_ops.expand_gate); None when the fused form does not apply
-        (the caller then runs the unfused chain — nothing was consumed)."""
+        (the caller then runs the unfused chain — nothing was consumed). When
+        `lse` is provided, also fuses `PreparedSinkFold`'s exact FP64->BF16 scaling."""
         if not (out.is_cuda and x.dtype == torch.bfloat16 and diet("expand_gate")):
             return None
         from .lanes import lane
@@ -1213,7 +1254,8 @@ class Hy4LayerAttention:
         from .fused_ops import expand_gate
 
         first, last = self.sharding.head_range
-        flat = expand_gate(out, self.expand_wuv[first:last], stashed[1])
+        sink = self.weights.sink if lse is not None else None
+        flat = expand_gate(out, self.expand_wuv[first:last], stashed[1], lse=lse, sink=sink)
         if flat is None:
             return None
         stashes[lane()] = None

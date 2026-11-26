@@ -74,13 +74,19 @@ class DflyHiddenCorrection:
     up_proj: torch.Tensor       # [inter_local, 2H] BF16 (column-sharded)
     down_proj: torch.Tensor     # [H, inter_local] BF16 (row-sharded)
     eps: float
+    gate_up_proj: torch.Tensor | None = None
 
     def forward(self, hidden, previous_embeds, *, collectives=None):
         left = rms_norm(hidden, self.hidden_norm, self.eps)
         right = rms_norm(previous_embeds, self.embed_norm, self.eps)
         merged = torch.cat((left, right), dim=-1)
-        gate = merged @ self.gate_proj.T
-        up = merged @ self.up_proj.T
+        if self.gate_up_proj is not None:
+            inter = int(self.gate_proj.shape[0])
+            gate_up = merged @ self.gate_up_proj.T
+            gate, up = gate_up[..., :inter], gate_up[..., inter:]
+        else:
+            gate = merged @ self.gate_proj.T
+            up = merged @ self.up_proj.T
         delta = (F.silu(gate) * up) @ self.down_proj.T
         if collectives is not None:
             delta = collectives.all_reduce(delta)
@@ -150,9 +156,12 @@ class DflyBlock:
         for name, tensor in (("gate_proj", hc_gate), ("up_proj", hc_up), ("down_proj", hc_down)):
             if tensor.dtype != torch.bfloat16:
                 raise ValueError(f"{corr_prefix}.{name}.weight: DFly2 stays pure BF16")
+        hc_inter_local = int(hc_gate.shape[0])
+        hc_gate_up = torch.cat((hc_gate, hc_up), dim=0).contiguous()
         hidden_correction = DflyHiddenCorrection(
             hidden_norm=hc_hidden_norm, embed_norm=hc_embed_norm,
-            gate_proj=hc_gate, up_proj=hc_up, down_proj=hc_down, eps=eps)
+            gate_proj=hc_gate_up[:hc_inter_local], up_proj=hc_gate_up[hc_inter_local:],
+            down_proj=hc_down, eps=eps, gate_up_proj=hc_gate_up)
 
         # Dense layers bound to target KV and target index producers.
         target_kv = config.dfly_target_kv_layers
@@ -172,16 +181,22 @@ class DflyBlock:
             input_norm = builder.norm(f"{lp}.input_layernorm.weight", hidden)
             post_norm = builder.norm(f"{lp}.post_attention_layernorm.weight", hidden)
             mlp_prefix = f"{lp}.mlp"
-            mlp_weights = DenseMlpWeights(
-                gate_proj=builder.linear(f"{mlp_prefix}.gate_proj", (dfly_inter, hidden),
-                                         row_range=dense_range),
-                up_proj=builder.linear(f"{mlp_prefix}.up_proj", (dfly_inter, hidden),
-                                       row_range=dense_range),
-                down_proj=builder.linear(f"{mlp_prefix}.down_proj", (hidden, dfly_inter),
-                                         column_range=dense_range))
-            for name in ("gate_proj", "up_proj", "down_proj"):
-                if getattr(mlp_weights, name).dtype != torch.bfloat16:
+            gate_w = builder.linear(f"{mlp_prefix}.gate_proj", (dfly_inter, hidden),
+                                    row_range=dense_range)
+            up_w = builder.linear(f"{mlp_prefix}.up_proj", (dfly_inter, hidden),
+                                  row_range=dense_range)
+            down_w = builder.linear(f"{mlp_prefix}.down_proj", (hidden, dfly_inter),
+                                    column_range=dense_range)
+            for name, tensor in (("gate_proj", gate_w), ("up_proj", up_w), ("down_proj", down_w)):
+                if tensor.dtype != torch.bfloat16:
                     raise ValueError(f"{mlp_prefix}.{name}.weight: DFly2 dense FFN stays BF16")
+            inter_local = int(gate_w.shape[0])
+            gate_up_w = torch.cat((gate_w, up_w), dim=0).contiguous()
+            mlp_weights = DenseMlpWeights(
+                gate_proj=gate_up_w[:inter_local],
+                up_proj=gate_up_w[inter_local:],
+                down_proj=down_w,
+                gate_up_proj=gate_up_w)
             layers.append(DflyLayer(
                 index=idx,
                 target_kv_layer=target_kv[idx],
@@ -377,6 +392,14 @@ class DflyState:
                 owned.reshape(bs * W).to(torch.int32).contiguous()
 
         # Sparse mode: tapped history offsets + owned causal block slots, tightly packed.
+        if dev.type == "cuda":
+            from .fused_ops import dfly_build_sparse_indices
+
+            return dfly_build_sparse_indices(
+                self.hist_local[plane], self.hist_count[plane],
+                rows_t, anchors_t,
+                cache.row_base_dev.to(dev), cache.row_cap_dev.to(dev),
+                query_width=W, draft_topk=draft_topk, world=world, rank=rank)
         T = self.target_topk
         hist_loc = self.hist_local[plane].index_select(0, rows_t)            # [B, T] int32
         hist_cnt = self.hist_count[plane].index_select(0, rows_t)            # [B] int32

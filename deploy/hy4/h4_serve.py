@@ -849,7 +849,8 @@ def run_generate_steps(ctx, cmd, *, row=0, admit_only=False, preempt=None, spec_
         if n >= 4096:
             # the engine's prefill wall (first chunk to the last chunk's enqueue + absorb;
             # paused intervals included when chunked) — TTFT minus HTTP/template/queue
-            torch.cuda.synchronize(dev)
+            if os.environ.get("HY4_TRACE_PREFILL_SYNC") == "1":
+                torch.cuda.synchronize(dev)
             dt = time.monotonic() - t_prefill
             trace(ctx.rank, f"prefill {n} tokens on row {row}: {dt:.2f} s ({n / max(dt, 1e-9):.0f} tok/s), "
                             f"{sum(1 for st in steps if st[2])} overlapped pairs of {len(steps)} steps"
@@ -3019,18 +3020,19 @@ def main():
                 if getattr(built.weights, "dfly", None) is not None:
                     released += sum(quantize_attention(layer.attention, keep_bf16=keep)
                                     for layer in built.weights.dfly.layers)
-                if os.environ.get("HY4_HEAD_BF16") == "1":
-                    # consult18 P7: decode-family head reads a BF16 copy (the
-                    # checkpoint's values; the FP32 head is their upcast)
-                    built.decoder._head_bf16 = built.weights.head.to(torch.bfloat16)
-                    if os.environ.get("HY4_HEAD_FP32_DROP") == "1":
-                        # consult18 P9: every head call reads the BF16 copy (FP32 out);
-                        # the FP32 upcast (354 MB/rank) is released
-                        from ignition.recipes.hy4.w8 import Bf16HeadView
-                        built.weights.head = Bf16HeadView(built.decoder._head_bf16)
                 torch.cuda.empty_cache()
                 trace(rank, f"w8: attention pack + o_proj INT8 for <= 16-row calls"
                             f"{' (BF16 kept for prefill)' if keep else ''}, {released / 2**30:.2f} GB BF16 released")
+            if os.environ.get("HY4_HEAD_BF16") == "1":
+                # consult18 P7: decode-family head reads a BF16 copy (the
+                # checkpoint's values; the FP32 head is their upcast)
+                built.decoder._head_bf16 = built.weights.head.to(torch.bfloat16)
+                if os.environ.get("HY4_HEAD_FP32_DROP") == "1":
+                    # consult18 P9: every head call reads the BF16 copy (FP32 out);
+                    # the FP32 upcast (354 MB/rank) is released
+                    from ignition.recipes.hy4.w8 import Bf16HeadView
+                    built.weights.head = Bf16HeadView(built.decoder._head_bf16)
+                    torch.cuda.empty_cache()
             built.decoder.partial_wire = args.partial_wire   # before the plan book binds the folds
             built.wire_operators(session="prepared")
             shp = {w: built.decoder.default_call_shape((1, w)) for w in PREFILL_WIDTHS}
@@ -3050,12 +3052,14 @@ def main():
                 built.decoder.bind_plan_book(None, all_shapes, sink_variants=(False,), share_scratch=True,
                                              lanes=2 if args.overlap else 1)
                 # the sink-bound (local-head) variant: the graph-capture shapes, and
-                # with replicated short-context KV every decode-family shape
+                # with replicated short-context KV every decode-family and prefill shape
                 bound = [decode_shape, shp[CHUNK]]
                 if SHORT_KV:
                     from ignition.recipes.hy4.wiring import batch_shape, verify_shape
                     bound += [verify_shape(t) for t in SPEC_ROWS] + [batch_shape(b) for b in BATCH_ROWS]
-                built.decoder.bind_plan_book(None, bound, sink_variants=(True,), share_scratch=True)
+                    bound += [shp[w] for w in PREFILL_WIDTHS if w != CHUNK]
+                built.decoder.bind_plan_book(None, bound, sink_variants=(True,), share_scratch=True,
+                                             lanes=2 if args.overlap else 1)
             else:
                 built.decoder.bind_plan_book(None, all_shapes, sink_variants=(True,), share_scratch=True)
             if args.overlap:

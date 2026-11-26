@@ -22,7 +22,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-__all__ = ["dequant_rows_int8", "dequant_slots_int8", "ihc_post_pre_split", "quant_rows_int8", "moe_route", "scores_only_select", "merge_head_major", "rms_norm", "rope_interleaved", "sigmoid_gate", "swiglu_f32", "store_owned_rows", "candidate_pick", "rms_norm_tree", "index_key_prep", "latent_prep", "expand_gate", "index_scores_fused", "quant_owner_blocks_int8", "lse_switch_merge_int8", "lse_final_merge_int8"]
+__all__ = ["dequant_rows_int8", "dequant_slots_int8", "ihc_post_pre_split", "quant_rows_int8", "moe_route", "scores_only_select", "merge_head_major", "rms_norm", "rope_interleaved", "sigmoid_gate", "swiglu_f32", "store_owned_rows", "candidate_pick", "rms_norm_tree", "index_key_prep", "latent_prep", "expand_gate", "index_scores_fused", "index_scores_prefill_fused", "quant_owner_blocks_int8", "lse_switch_merge_int8", "lse_final_merge_int8", "copy_slots_bf16_head_major", "lse_switch_merge_bf16", "lse_final_merge_bf16", "prefetch_weight_l2", "dfly_build_sparse_indices"]
 
 _INV_FREQ = {}
 
@@ -240,22 +240,65 @@ def _latent_prep_kernel(kv_ptr, w_ptr, pos_ptr, inv_ptr, out_ptr, kv_stride, eps
     tl.store(out_ptr + row * (N + ROPE) + N + j, rr.to(xr.dtype).to(out_ptr.dtype.element_ty))
 
 
+@triton.jit
+def _latent_prep_rows_kernel(kv_ptr, w_ptr, pos_ptr, inv_ptr, out_ptr, kv_stride, eps,
+                             N: tl.constexpr, ROPE: tl.constexpr, BLOCK_N: tl.constexpr):
+    """Fused latent row (`rms_norm_rows` + interleaved RoPE) for any row count."""
+    row = tl.program_id(0).to(tl.int64)
+    base = kv_ptr + row * kv_stride
+    offs = tl.arange(0, BLOCK_N)
+    live = offs < N
+    x = tl.load(base + offs, mask=live, other=0.0).to(tl.float32)
+    ms = tl.sum(x * x, axis=0) / N
+    r = libdevice.rsqrt(libdevice.add_rn(ms, eps))
+    w = tl.load(w_ptr + offs, mask=live, other=0.0).to(tl.float32)
+    y = libdevice.mul_rn(w, libdevice.mul_rn(x, r))
+    tl.store(out_ptr + row * (N + ROPE) + offs, y.to(out_ptr.dtype.element_ty), mask=live)
+    j = tl.arange(0, ROPE)
+    xr = tl.load(base + N + j)
+    xf = xr.to(tl.float32)
+    ev, od = tl.split(tl.reshape(xf, [ROPE // 2, 2]))
+    swapped = tl.reshape(tl.join(od, ev), [ROPE])
+    even = (j % 2) == 0
+    pos = tl.load(pos_ptr + row).to(tl.float32)
+    inv = tl.load(inv_ptr + j // 2)
+    angle = libdevice.mul_rn(pos, inv)
+    other = tl.where(even, -swapped, swapped)
+    rr = libdevice.add_rn(libdevice.mul_rn(xf, libdevice.cos(angle)),
+                          libdevice.mul_rn(other, libdevice.sin(angle)))
+    tl.store(out_ptr + row * (N + ROPE) + N + j, rr.to(xr.dtype).to(out_ptr.dtype.element_ty))
+
+
 def latent_prep(kv_raw, weight, eps, positions, *, lora, rope_dim, theta):
-    """`cat(rms_norm(kv_raw[:, :lora]), rope(kv_raw[:, lora:lora + rope_dim]))` for the
-    decode family's few rows in one launch, or None when not that shape."""
+    """`cat(rms_norm(kv_raw[:, :lora]), rope(kv_raw[:, lora:lora + rope_dim]))`
+    in one launch across all row counts, or None when not that shape."""
     rows = int(kv_raw.shape[0]) if kv_raw.dim() == 2 else -1
-    if rows < 1 or rows > 4 or kv_raw.stride(-1) != 1 or int(kv_raw.shape[1]) != lora + rope_dim:
+    lora_i, rope_i = int(lora), int(rope_dim)
+    if (rows < 1 or kv_raw.stride(-1) != 1 or int(kv_raw.shape[1]) != lora_i + rope_i
+            or rope_i & (rope_i - 1) or int(positions.numel()) != rows):
         return None
-    bw = _torch_mean_block_width(rows, int(lora))
-    if bw is None or rope_dim & (rope_dim - 1) or int(positions.numel()) != rows:
-        return None
-    out = torch.empty((rows, lora + rope_dim), dtype=kv_raw.dtype, device=kv_raw.device)
-    _latent_prep_kernel[(rows,)](kv_raw, weight.contiguous(), positions.reshape(-1),
-                                 _inv_freq(int(rope_dim), theta, kv_raw.device), out, kv_raw.stride(0),
-                                 float(eps), _mean_factor(rows, int(lora)), BW=bw,
-                                 K=int(lora) // (4 * bw), ROPE=int(rope_dim), num_warps=4,
-                                 enable_fp_fusion=False)
-    return out
+    from .runtime import SWITCHES
+
+    out = torch.empty((rows, lora_i + rope_i), dtype=kv_raw.dtype, device=kv_raw.device)
+    inv = _inv_freq(rope_i, theta, kv_raw.device)
+    if rows <= 4 and SWITCHES.get("rms_tree") == "on":
+        bw = _torch_mean_block_width(rows, lora_i)
+        if bw is not None:
+            _latent_prep_kernel[(rows,)](kv_raw, weight.contiguous(), positions.reshape(-1),
+                                         inv, out, kv_raw.stride(0), float(eps),
+                                         _mean_factor(rows, lora_i), BW=bw,
+                                         K=lora_i // (4 * bw), ROPE=rope_i, num_warps=4,
+                                         enable_fp_fusion=False)
+            return out
+    if lora_i <= 8192 and SWITCHES.get("rms_rows") == "on":
+        block_n = triton.next_power_of_2(lora_i)
+        _latent_prep_rows_kernel[(rows,)](kv_raw, weight.contiguous(), positions.reshape(-1),
+                                          inv, out, kv_raw.stride(0), float(eps),
+                                          N=lora_i, ROPE=rope_i, BLOCK_N=block_n,
+                                          num_warps=8 if block_n >= 4096 else 4,
+                                          enable_fp_fusion=False)
+        return out
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -266,11 +309,17 @@ def latent_prep(kv_raw, weight, eps, positions, *, lora, rope_dim, theta):
 # SGEMM's), rounded once to BF16 (= the einsum's `.to(bf16)`), then gated with
 # torch's sigmoid / product rounding (exact; libdevice without FTZ). Replaces
 # out.float(), the per-step FP32 copy of the W_UV shard, the GEMM, the cast
-# and the gate kernel.
+# and the gate kernel. Optional HAS_SINK fuses PreparedSinkFold's exact
+# FP64->BF16 scaling (`out *= sigmoid(lse_e - sink).to(bf16)`) inline.
 # --------------------------------------------------------------------------
+_LN2_F64 = math.log(2.0)
+
+
 @triton.jit
-def _expand_gate_kernel(o_ptr, w_ptr, g_ptr, out_ptr, HEADS, V, D, o_sr, o_sh, w_sh, w_sv, g_stride,
-                        BLOCK_V: tl.constexpr, BLOCK_D: tl.constexpr):
+def _expand_gate_kernel(o_ptr, w_ptr, g_ptr, lse_ptr, sink_ptr, out_ptr, HEADS, V, D,
+                        o_sr, o_sh, w_sh, w_sv, g_stride, lse_sr, lse_sh,
+                        BLOCK_V: tl.constexpr, BLOCK_D: tl.constexpr,
+                        HAS_SINK: tl.constexpr, LN2_F64: tl.constexpr):
     rh = tl.program_id(0)
     vb = tl.program_id(1)
     r = (rh // HEADS).to(tl.int64)
@@ -278,6 +327,13 @@ def _expand_gate_kernel(o_ptr, w_ptr, g_ptr, out_ptr, HEADS, V, D, o_sr, o_sh, w
     d = tl.arange(0, BLOCK_D)
     v = vb * BLOCK_V + tl.arange(0, BLOCK_V)
     o = tl.load(o_ptr + r * o_sr + h * o_sh + d, mask=d < D, other=0.0).to(tl.float32)
+    if HAS_SINK:
+        lse_val = tl.load(lse_ptr + r * lse_sr + h * lse_sh).to(tl.float64)
+        sink_val = tl.load(sink_ptr + h).to(tl.float64)
+        lse_e = lse_val * LN2_F64
+        factor64 = 1.0 / (1.0 + tl.exp(-(lse_e - sink_val)))
+        factor_o = factor64.to(tl.bfloat16).to(tl.float32)
+        o = (o * factor_o).to(tl.bfloat16).to(tl.float32)
     w = tl.load(w_ptr + h.to(tl.int64) * w_sh + v[:, None].to(tl.int64) * w_sv + d[None, :],
                 mask=(v[:, None] < V) & (d[None, :] < D), other=0.0).to(tl.float32)
     e = tl.sum(w * o[None, :], axis=1).to(tl.bfloat16).to(tl.float32)
@@ -287,9 +343,11 @@ def _expand_gate_kernel(o_ptr, w_ptr, g_ptr, out_ptr, HEADS, V, D, o_sr, o_sh, w
     tl.store(out_ptr + r * (HEADS * V) + col, libdevice.mul_rn(e, s).to(tl.bfloat16), mask=v < V)
 
 
-def expand_gate(out, wuv, gate_raw, *, block_v=32):
+def expand_gate(out, wuv, gate_raw, *, block_v=32, lse=None, sink=None):
     """`(einsum("rhd,hvd->rhv", out.float(), wuv.float()).to(bf16) * sigmoid(gate)).reshape(rows, -1)`
-    up to the expansion's FP32 summation order, for BF16 operands; None if not that shape."""
+    up to the expansion's FP32 summation order, for BF16 operands; None if not that shape.
+    When `lse` ([rows, heads] FP32 base-2) and `sink` ([heads] FP32) are passed,
+    fuses `PreparedSinkFold`'s exact FP64->BF16 scaling inline (bit-exact)."""
     if out.dim() != 3 or wuv.dim() != 3 or out.dtype != torch.bfloat16 or wuv.dtype != torch.bfloat16:
         return None
     rows, heads, D = (int(v) for v in out.shape)
@@ -300,11 +358,26 @@ def expand_gate(out, wuv, gate_raw, *, block_v=32):
     g = gate_raw.reshape(rows, -1)
     if int(g.shape[1]) != heads * V or g.stride(-1) != 1 or g.dtype != torch.bfloat16:
         return None
+    has_sink = lse is not None
+    if has_sink:
+        if (sink is None or lse.dim() != 2 or tuple(lse.shape) != (rows, heads)
+                or lse.dtype != torch.float32 or int(sink.numel()) != heads):
+            return None
+        sink_f32 = sink.reshape(-1) if sink.dtype == torch.float32 else sink.reshape(-1).float()
+        if not sink_f32.is_contiguous():
+            sink_f32 = sink_f32.contiguous()
+        lse_arg, sink_arg = lse, sink_f32
+        lse_sr, lse_sh = int(lse.stride(0)), int(lse.stride(1))
+    else:
+        lse_arg, sink_arg = out, out
+        lse_sr, lse_sh = 0, 0
     flat = torch.empty((rows, heads * V), dtype=torch.bfloat16, device=out.device)
     _expand_gate_kernel[(rows * heads, triton.cdiv(V, block_v))](
-        out, wuv, g, flat, heads, V, D, out.stride(0), out.stride(1), wuv.stride(0), wuv.stride(1),
-        g.stride(0),
-        BLOCK_V=block_v, BLOCK_D=D, num_warps=4, enable_reflect_ftz=False)
+        out, wuv, g, lse_arg, sink_arg, flat, heads, V, D,
+        out.stride(0), out.stride(1), wuv.stride(0), wuv.stride(1), g.stride(0),
+        lse_sr, lse_sh,
+        BLOCK_V=block_v, BLOCK_D=D, HAS_SINK=has_sink, LN2_F64=_LN2_F64,
+        num_warps=4, enable_reflect_ftz=False)
     return flat
 
 
@@ -362,15 +435,54 @@ def _index_scores_kernel(q_ptr, wt_ptr, key_ptr, owned_ptr, out_ptr, width, out_
     tl.store(out_ptr + r * out_stride + w, logit, mask=w < width)
 
 
+@triton.jit
+def _index_scores_prefill_kernel(q_ptr, wt_ptr, key_ptr, owned_ptr, out_ptr, width, out_stride,
+                                 H: tl.constexpr, D: tl.constexpr, BLOCK_W: tl.constexpr,
+                                 STEPS: tl.constexpr):
+    """Fused prefill indexer scores: eliminates the [block_rows, 32, width] FP32
+    HBM intermediate completely, reuses each row's query tile across STEPS key
+    blocks, and skips causal blocks past `owned`."""
+    r = tl.program_id(0).to(tl.int64)
+    wb_chunk = tl.program_id(1)
+    w_chunk0 = wb_chunk * (STEPS * BLOCK_W)
+    owned = tl.load(owned_ptr + r)
+    out_row = out_ptr + r * out_stride
+    if w_chunk0 >= owned:
+        neg_inf = tl.full((BLOCK_W,), float("-inf"), dtype=tl.float32)
+        for s in tl.static_range(STEPS):
+            w = w_chunk0 + s * BLOCK_W + tl.arange(0, BLOCK_W)
+            tl.store(out_row + w, neg_inf, mask=w < width)
+        return
+    h = tl.arange(0, H)
+    d = tl.arange(0, D)
+    q = tl.load(q_ptr + r * (H * D) + h[:, None] * D + d[None, :]).to(tl.bfloat16)
+    wt = tl.load(wt_ptr + r * H + h)
+    for s in tl.static_range(STEPS):
+        w0 = w_chunk0 + s * BLOCK_W
+        w = w0 + tl.arange(0, BLOCK_W)
+        if w0 >= owned:
+            tl.store(out_row + w, tl.full((BLOCK_W,), float("-inf"), dtype=tl.float32),
+                     mask=w < width)
+        elif w0 < width:
+            live = (w < width) & (w < owned)
+            keys = tl.load(key_ptr + w[:, None].to(tl.int64) * D + d[None, :],
+                           mask=live[:, None], other=0.0)
+            prod = tl.maximum(tl.dot(q, tl.trans(keys)), 0.0)
+            logit = tl.sum(wt[:, None] * prod, axis=0)
+            logit = tl.where(w < owned, logit, float("-inf"))
+            tl.store(out_row + w, logit, mask=w < width)
+
+
 def index_scores_fused(q, x, weights_proj, key_rows, owned, *, width, scale_a, scale_b,
                        block_w=64, bases=None):
-    """The masked indexer logits [rows, width] FP32 from the FP32 rotated query
-    [rows, H, D], the layer input x [rows, K] (BF16), the FP32 weights_proj
-    [H, K], the row's key segment key_rows [>= width, D] (BF16, contiguous) and
-    the owned key counts [rows] (int64); None when not that shape. `bases`
-    [rows] (int64): each query row's first key slot inside `key_rows` (query
-    rows of different request rows); None: every row reads from slot 0."""
-    if q.dim() != 3 or q.dtype != torch.float32 or not q.is_contiguous():
+    """The masked indexer logits [rows, width] FP32 from the BF16 or FP32
+    rotated query [rows, H, D], the layer input x [rows, K] (BF16), the FP32
+    weights_proj [H, K], the row's key segment key_rows [>= width, D] (BF16,
+    contiguous) and the owned key counts [rows] (int64); None when not that
+    shape. `bases` [rows] (int64): each query row's first key slot inside
+    `key_rows` (query rows of different request rows); None: every row reads
+    from slot 0."""
+    if q.dim() != 3 or q.dtype not in (torch.float32, torch.bfloat16) or not q.is_contiguous():
         return None
     rows, H, D = (int(v) for v in q.shape)
     if (rows < 1 or rows > 64 or H & (H - 1) or D & (D - 1) or H < 16 or D < 16
@@ -389,6 +501,32 @@ def index_scores_fused(q, x, weights_proj, key_rows, owned, *, width, scale_a, s
             q, wt, key_rows, owned.reshape(-1), out, width, width,
             bases.reshape(-1) if per_row else owned, H=H, D=D, BLOCK_W=block_w,
             PER_ROW_BASE=per_row, num_warps=4)
+    return out
+
+
+def index_scores_prefill_fused(q, x, weights_proj, key_rows, owned, *, width, scale_a, scale_b,
+                               block_w=64, steps=4):
+    """Fused prefill indexer logits [rows, width] FP32 for rows > 64 (single
+    request row key segment). Exact BF16xBF16->FP32 products (cuBLAS FP32
+    weights_proj GEMM + register-fused ReLU/head-sum/causal-mask)."""
+    if q.dim() != 3 or q.dtype not in (torch.float32, torch.bfloat16) or not q.is_contiguous():
+        return None
+    rows, H, D = (int(v) for v in q.shape)
+    if (rows < 1 or H & (H - 1) or D & (D - 1) or H < 16 or D < 16
+            or weights_proj.dtype != torch.float32 or not weights_proj.is_contiguous()
+            or int(weights_proj.shape[0]) != H or key_rows.stride(-1) != 1
+            or key_rows.dtype != torch.bfloat16 or int(key_rows.stride(0)) != D
+            or int(owned.numel()) != rows):
+        return None
+    wt = ((x.float() @ weights_proj.T) * float(scale_a)) * float(scale_b)
+    if not wt.is_contiguous():
+        wt = wt.contiguous()
+    out = torch.empty((rows, width), dtype=torch.float32, device=q.device)
+    if width:
+        chunk_w = block_w * steps
+        _index_scores_prefill_kernel[(rows, triton.cdiv(width, chunk_w))](
+            q, wt, key_rows, owned.reshape(-1), out, width, width,
+            H=H, D=D, BLOCK_W=block_w, STEPS=steps, num_warps=4)
     return out
 
 
@@ -954,10 +1092,10 @@ def _scores_only_select_kernel(offers_ptr, cand_ptr, pos_ptr, out_val_ptr, out_p
     owner = j // OFFER
     earlier = tl.sum(((owner < RANK) & (stacked == limit) & live).to(tl.int32))
     mine = tl.maximum(TOPK - above - earlier, 0)
-    # saturation: some rank's last offered score is finite and reaches the cut
+    # saturation: some rank's last offered score is finite and strictly above the cut
     last = (j % OFFER) == OFFER - 1
     # (the reference checks the offers only when they are narrower than the row)
-    sat = (tl.sum((last & finite_s & (stacked >= limit)).to(tl.int32)) > 0) & (OFFER < WIDTH)
+    sat = (tl.sum((last & finite_s & (stacked > limit)).to(tl.int32)) > 0) & (OFFER < WIDTH)
     nan = tl.sum((stacked != stacked).to(tl.int32)) > 0
 
     i = tl.arange(0, NCAND)
@@ -966,10 +1104,10 @@ def _scores_only_select_kernel(offers_ptr, cand_ptr, pos_ptr, out_val_ptr, out_p
     p = tl.load(pos_ptr + r * WIDTH + i, mask=inside, other=-1)
     finite_v = (v == v) & (v != float("inf")) & (v != float("-inf"))
     n_gt = tl.sum((finite_v & (v > limit)).to(tl.int32))
-    n_pl = tl.sum((finite_v & (v == limit)).to(tl.int32))
+    n_pl = tl.sum((inside & (i < OFFER) & finite_v & (v == limit)).to(tl.int32))
     n = n_gt + tl.minimum(n_pl, mine)
-    # truncation: this rank's first un-offered candidate reaches the cut
-    trunc = tl.sum(((i == OFFER) & inside & finite_v & (v >= limit)).to(tl.int32)) > 0
+    # truncation: this rank's first un-offered candidate strictly exceeds the cut
+    trunc = tl.sum(((i == OFFER) & inside & finite_v & (v > limit)).to(tl.int32)) > 0
     # the input contract: descending scores, ties in ascending position, no NaN
     v_next = tl.load(cand_ptr + r * WIDTH + i + 1, mask=i + 1 < WIDTH, other=float("-inf"))
     p_next = tl.load(pos_ptr + r * WIDTH + i + 1, mask=i + 1 < WIDTH, other=-1)
@@ -1649,3 +1787,272 @@ def lse_final_merge_int8(mine4, mine4_lse, base0, *, rows, hpr, width,
         mine4, mine4_lse, base0, int(slot_stride), int(soff), int(lse_part),
         out, out_lse, n, int(rows), int(width),
         HPR=int(hpr), PARTNER=int(partner), BLOCK_W=block)
+
+
+# --------------------------------------------------------------------------
+# Exact BF16 CE gather (head-major) & fused exact BF16 LSE relay: removes all
+# local staging copies / index_select / stack / final permute while keeping
+# BF16 precision bit-identical to the unfused BF16 CE path.
+# --------------------------------------------------------------------------
+@triton.jit
+def _copy_slots_bf16_head_major_kernel(base_ptr, src_ptr, out_ptr, N, W, SLOT_BYTES,
+                                       HPR, QROWS, BLOCK_W: tl.constexpr, ROWS: tl.constexpr):
+    k = tl.program_id(1)
+    slot = tl.load(src_ptr + k).to(tl.int64)
+    r = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    c = tl.arange(0, BLOCK_W)
+    mask = (r[:, None] < N) & (c[None, :] < W)
+    src_base = (base_ptr + slot * SLOT_BYTES).to(tl.pointer_type(tl.bfloat16))
+    val = tl.load(src_base + r[:, None].to(tl.int64) * W + c[None, :], mask=mask, other=0.0)
+    off = ((slot * HPR + r % HPR) * QROWS + r // HPR).to(tl.int64) * W
+    tl.store(out_ptr + off[:, None] + c[None, :], val, mask=mask)
+
+
+def copy_slots_bf16_head_major(slots, sources, n, width, out, *, hpr, rows):
+    """Copy `[world, gather_slot]` BF16 slots straight into contiguous
+    head-major `[world * hpr, rows, width]` BF16 in one launch."""
+    k = int(sources.numel())
+    rows_per_block = max(1, 4096 // triton.next_power_of_2(width))
+    _copy_slots_bf16_head_major_kernel[(triton.cdiv(n, rows_per_block), k)](
+        slots.view(torch.int8), sources, out, int(n), int(width), int(slots.stride(0)),
+        int(hpr), int(rows), BLOCK_W=triton.next_power_of_2(width),
+        ROWS=rows_per_block, num_warps=4)
+
+
+@triton.jit
+def _lse_src_lv_bf16(base, SLOT, LOFF, src, owner, lse_ptr, h, row, hr, ROWS,
+                     HPR: tl.constexpr, SELF: tl.constexpr):
+    if src == SELF:
+        head = owner * HPR + h
+        lv = tl.load(lse_ptr + head * ROWS + row)
+    else:
+        slot_l = (base + src * SLOT + LOFF).to(tl.pointer_type(tl.float32))
+        lv = tl.load(slot_l + hr)
+    return lv
+
+
+@triton.jit
+def _lse_src_pv_bf16(base, SLOT, src, owner, hm_ptr, h, row, hr, c, W, ROWS,
+                     HPR: tl.constexpr, SELF: tl.constexpr):
+    if src == SELF:
+        head = owner * HPR + h
+        pv = tl.load(hm_ptr + (head * ROWS + row).to(tl.int64) * W + c,
+                     mask=c < W, other=0.0).to(tl.float32)
+    else:
+        slot_p = (base + src * SLOT).to(tl.pointer_type(tl.bfloat16))
+        pv = tl.load(slot_p + hr.to(tl.int64) * W + c,
+                     mask=c < W, other=0.0).to(tl.float32)
+    return pv
+
+
+@triton.jit
+def _lse_switch_merge_bf16_kernel(hm_ptr, lse_ptr, half0, half1, SLOT, LOFF,
+                                  mine_ptr, mine_lse_ptr, out4_ptr, out4_lse_ptr,
+                                  ROWS, W, HPR: tl.constexpr, ME: tl.constexpr,
+                                  PARTNER: tl.constexpr, SWITCH: tl.constexpr,
+                                  NS: tl.constexpr, BLOCK_W: tl.constexpr):
+    """Exact BF16 phase-1 switch merge: merges own heads -> FP32 `mine` and
+    partner heads -> BF16 `out4` in SWITCH source order in one launch."""
+    hr = tl.program_id(0).to(tl.int64)
+    h = hr // ROWS
+    row = hr % ROWS
+    c = tl.arange(0, BLOCK_W)
+    mask = c < W
+    block_off = hr * W + c
+
+    peak = _lse_src_lv_bf16(half0, SLOT, LOFF, SWITCH[0], ME,
+                            lse_ptr, h, row, hr, ROWS, HPR, ME)
+    for s in tl.static_range(1, NS):
+        lv = _lse_src_lv_bf16(half0, SLOT, LOFF, SWITCH[s], ME,
+                              lse_ptr, h, row, hr, ROWS, HPR, ME)
+        peak = tl.maximum(peak, lv)
+    finite = (peak == peak) & (peak != float("inf")) & (peak != float("-inf"))
+    peak = tl.where(finite, peak, 0.0)
+    total = 0.0
+    acc = tl.zeros((BLOCK_W,), dtype=tl.float32)
+    for s in tl.static_range(NS):
+        lv = _lse_src_lv_bf16(half0, SLOT, LOFF, SWITCH[s], ME,
+                              lse_ptr, h, row, hr, ROWS, HPR, ME)
+        pv = _lse_src_pv_bf16(half0, SLOT, SWITCH[s], ME,
+                              hm_ptr, h, row, hr, c, W, ROWS, HPR, ME)
+        w = libdevice.exp2(libdevice.sub_rn(lv, peak))
+        total = libdevice.add_rn(total, w)
+        acc = libdevice.add_rn(acc, libdevice.mul_rn(pv, w))
+    seen = total > 0
+    safe = tl.maximum(total, 1e-30)
+    mine_out = tl.where(seen, libdevice.div_rn(acc, safe), 0.0)
+    mine_lse = tl.where(seen, libdevice.add_rn(peak, libdevice.log2(safe)), float("-inf"))
+    tl.store(mine_ptr + block_off, mine_out, mask=mask)
+    tl.store(mine_lse_ptr + hr, mine_lse)
+
+    peak = _lse_src_lv_bf16(half1, SLOT, LOFF, SWITCH[0], PARTNER,
+                            lse_ptr, h, row, hr, ROWS, HPR, ME)
+    for s in tl.static_range(1, NS):
+        lv = _lse_src_lv_bf16(half1, SLOT, LOFF, SWITCH[s], PARTNER,
+                              lse_ptr, h, row, hr, ROWS, HPR, ME)
+        peak = tl.maximum(peak, lv)
+    finite = (peak == peak) & (peak != float("inf")) & (peak != float("-inf"))
+    peak = tl.where(finite, peak, 0.0)
+    total = 0.0
+    acc = tl.zeros((BLOCK_W,), dtype=tl.float32)
+    for s in tl.static_range(NS):
+        lv = _lse_src_lv_bf16(half1, SLOT, LOFF, SWITCH[s], PARTNER,
+                              lse_ptr, h, row, hr, ROWS, HPR, ME)
+        pv = _lse_src_pv_bf16(half1, SLOT, SWITCH[s], PARTNER,
+                              hm_ptr, h, row, hr, c, W, ROWS, HPR, ME)
+        w = libdevice.exp2(libdevice.sub_rn(lv, peak))
+        total = libdevice.add_rn(total, w)
+        acc = libdevice.add_rn(acc, libdevice.mul_rn(pv, w))
+    seen = total > 0
+    safe = tl.maximum(total, 1e-30)
+    theirs_out = tl.where(seen, libdevice.div_rn(acc, safe), 0.0)
+    theirs_lse = tl.where(seen, libdevice.add_rn(peak, libdevice.log2(safe)), float("-inf"))
+    tl.store(out4_ptr + block_off, tl.cast(theirs_out, tl.bfloat16), mask=mask)
+    tl.store(out4_lse_ptr + hr, theirs_lse)
+
+
+@triton.jit
+def _lse_final_merge_bf16_kernel(mine4_ptr, mine4_lse_ptr, base0, SLOT, LOFF,
+                                 out_ptr, out_lse_ptr, ROWS, W,
+                                 HPR: tl.constexpr, PARTNER: tl.constexpr, BLOCK_W: tl.constexpr):
+    """Exact BF16 phase-2 pair merge straight to row-major `[rows, hpr, width]` BF16."""
+    hr = tl.program_id(0).to(tl.int64)
+    h = hr // ROWS
+    row = hr % ROWS
+    c = tl.arange(0, BLOCK_W)
+    mask = c < W
+    l0 = tl.load(mine4_lse_ptr + hr)
+    p0 = tl.load(mine4_ptr + hr * W + c, mask=mask, other=0.0)
+    slot_p = (base0 + PARTNER * SLOT).to(tl.pointer_type(tl.bfloat16))
+    slot_l = (base0 + PARTNER * SLOT + LOFF).to(tl.pointer_type(tl.float32))
+    l1 = tl.load(slot_l + hr)
+    p1 = tl.load(slot_p + hr * W + c, mask=mask, other=0.0).to(tl.float32)
+    out, lse = _lse_merge2_fp32(l0, l1, p0, p1, BLOCK_W)
+    tl.store(out_ptr + (row * HPR + h) * W + c, tl.cast(out, tl.bfloat16), mask=mask)
+    tl.store(out_lse_ptr + row * HPR + h, lse)
+
+
+def lse_switch_merge_bf16(head_major, lse_major, half0, half1, *, rows, hpr, width,
+                          lse_part, slot_stride, switch_ranks, me, partner,
+                          mine, mine_lse, out4, out4_lse):
+    """Fused exact BF16 phase-1 switch merge (bit-identical to unfused BF16 relay)."""
+    switch = tuple(int(v) for v in switch_ranks)
+    ns = len(switch)
+    if ns < 1 or int(me) not in switch or len(set(switch)) != ns:
+        raise ValueError(f"invalid switch_ranks {switch} for me={int(me)}")
+    n = int(hpr) * int(rows)
+    if not head_major.is_contiguous():
+        head_major = head_major.contiguous()
+    block = triton.next_power_of_2(width)
+    _lse_switch_merge_bf16_kernel[(n,)](
+        head_major, lse_major, half0, half1, int(slot_stride), int(lse_part),
+        mine, mine_lse, out4, out4_lse,
+        int(rows), int(width), HPR=int(hpr), ME=int(me), PARTNER=int(partner),
+        SWITCH=switch, NS=ns, BLOCK_W=block)
+
+
+def lse_final_merge_bf16(mine4, mine4_lse, base0, *, rows, hpr, width,
+                         lse_part, slot_stride, partner, out, out_lse):
+    """Fused exact BF16 phase-2 pair merge writing row-major `[rows, hpr, width]` BF16."""
+    n = int(hpr) * int(rows)
+    block = triton.next_power_of_2(width)
+    _lse_final_merge_bf16_kernel[(n,)](
+        mine4, mine4_lse, base0, int(slot_stride), int(lse_part),
+        out, out_lse, int(rows), int(width),
+        HPR=int(hpr), PARTNER=int(partner), BLOCK_W=block)
+
+
+# --------------------------------------------------------------------------
+# L2 weight prefetch (upstream pr130 pattern): warms contiguous weight storage
+# into L2 on an auxiliary stream concurrently with PCIe collectives.
+# --------------------------------------------------------------------------
+@triton.jit
+def _prefetch_weight_l2_kernel(words, word_count, sums,
+                               BLOCK: tl.constexpr, UNROLL: tl.constexpr):
+    block = tl.program_id(0).to(tl.int64)
+    grid = tl.num_programs(0).to(tl.int64)
+    lanes = tl.arange(0, BLOCK)
+    partial = tl.zeros((BLOCK,), dtype=tl.int64)
+    for base in range(block * BLOCK * UNROLL, word_count, grid * BLOCK * UNROLL):
+        for step in tl.static_range(UNROLL):
+            indices = base + step * BLOCK + lanes
+            partial += tl.load(words + indices, mask=indices < word_count, other=0)
+    tl.store(sums + block, tl.sum(partial, axis=0))
+
+
+def prefetch_weight_l2(tensor, sums, *, programs=16):
+    """Stream a contiguous CUDA weight tensor into L2 using `programs` CTAs."""
+    if not (isinstance(tensor, torch.Tensor) and tensor.is_cuda and tensor.is_contiguous()):
+        return
+    n_words = (tensor.numel() * tensor.element_size()) // 8
+    if n_words <= 0 or int(programs) <= 0:
+        return
+    words = tensor.reshape(-1).view(torch.uint8)[:n_words * 8].view(torch.int64)
+    _prefetch_weight_l2_kernel[(int(programs),)](
+        words, n_words, sums, BLOCK=2048, UNROLL=8, num_warps=16)
+
+
+# --------------------------------------------------------------------------
+# Fused DFly2 sparse index builder: compacts tapped target history + appends
+# rank-owned causal block slots in one launch per (request, block step).
+# --------------------------------------------------------------------------
+@triton.jit
+def _dfly_build_sparse_indices_kernel(hist_local_ptr, hist_count_ptr,
+                                      row_ids_ptr, anchors_ptr,
+                                      row_base_ptr, row_cap_ptr,
+                                      out_sel_ptr, out_cnt_ptr,
+                                      T, DRAFT_TOPK, WORLD, RANK,
+                                      W: tl.constexpr, BLOCK_T: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    b = pid // W
+    j = pid % W
+    row = tl.load(row_ids_ptr + b).to(tl.int64)
+    anchor = tl.load(anchors_ptr + b).to(tl.int64)
+    rbase = tl.load(row_base_ptr + row).to(tl.int64)
+    rcap = tl.load(row_cap_ptr + row).to(tl.int64)
+    hcnt_raw = tl.load(hist_count_ptr + row).to(tl.int32)
+
+    i = tl.arange(0, BLOCK_T)
+    in_t = i < T
+    hloc = tl.load(hist_local_ptr + row * T + i, mask=in_t, other=-1)
+    h_valid = in_t & (i < hcnt_raw) & (hloc >= 0) & (hloc.to(tl.int64) < rcap)
+    h_pos = tl.cumsum(h_valid.to(tl.int32), axis=0) - 1
+    h_cnt = tl.sum(h_valid.to(tl.int32))
+    h_slot = (rbase + hloc.to(tl.int64)).to(tl.int32)
+    out_row = out_sel_ptr + pid * DRAFT_TOPK
+    tl.store(out_row + h_pos, h_slot, mask=h_valid & (h_pos < DRAFT_TOPK))
+
+    cur = h_cnt
+    for m in tl.static_range(W):
+        pos = anchor + m
+        pos_c = tl.maximum(pos, 0)
+        loc = pos_c // WORLD
+        own = (m <= j) & (pos >= 0) & ((pos_c % WORLD) == RANK) & (loc < rcap)
+        tl.store(out_row + cur, (rbase + loc).to(tl.int32), mask=own & (cur < DRAFT_TOPK))
+        cur = cur + own.to(tl.int32)
+    total = tl.minimum(cur, DRAFT_TOPK)
+    tl.store(out_row + i, tl.full((BLOCK_T,), -1, tl.int32),
+             mask=(i >= total) & (i < DRAFT_TOPK))
+    tl.store(out_cnt_ptr + pid, total)
+
+
+def dfly_build_sparse_indices(hist_local_plane, hist_count_plane, row_ids, anchors,
+                              row_base_dev, row_cap_dev, *, query_width, draft_topk,
+                              world, rank):
+    """Fused sparse-mode DFly2 index builder (bit-identical to `DflyState.build_sparse_indices`)."""
+    bs = int(row_ids.shape[0])
+    W = int(query_width)
+    T = int(hist_local_plane.shape[1])
+    dt = int(draft_topk)
+    out_sel = torch.empty((bs * W, dt), dtype=torch.int32, device=row_ids.device)
+    out_cnt = torch.empty((bs * W,), dtype=torch.int32, device=row_ids.device)
+    if bs * W == 0:
+        return out_sel, out_cnt
+    block_t = triton.next_power_of_2(max(T, dt, 1))
+    _dfly_build_sparse_indices_kernel[(bs * W,)](
+        hist_local_plane.contiguous(), hist_count_plane.contiguous(),
+        row_ids.contiguous(), anchors.contiguous(),
+        row_base_dev.contiguous(), row_cap_dev.contiguous(),
+        out_sel, out_cnt, T, dt, int(world), int(rank),
+        W=W, BLOCK_T=block_t, num_warps=8 if block_t >= 2048 else 4)
+    return out_sel, out_cnt
