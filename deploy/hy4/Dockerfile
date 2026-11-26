@@ -30,3 +30,24 @@ CMD ["/opt/flare-local-inference/.venv/bin/python", "-m", "torch.distributed.run
 RUN apt-get update && apt-get install -y --no-install-recommends \
         liburing-dev liburing2 pkg-config \
     && rm -rf /var/lib/apt/lists/*
+
+# ── cand2 combined-boot wave: in-image rev provenance + baked lever defaults ──
+# None of the lever arms are locked on here: everything stays a runtime env
+# toggle. HY4_LSE_FUSE ships OFF ('off' — runtime.py SWITCHES accepts only
+# off|on, so the brief's '0' literal would raise at import); the boot arm
+# turns it on. M3a is baked armed (env_flag's own default is False).
+COPY IMAGE-REVS.json /opt/h4/IMAGE-REVS.json
+ENV HY4_CSF=csf \
+    HY4_MTP=1 \
+    HY4_SPEC=on \
+    HY4_SPEC_K=3 \
+    HY4_SPEC_DECODE_ROWS=1 \
+    H4_CHUNK=2048 \
+    H4_BATCH_ROWS=8 \
+    HY4_BATCH_EXTRA=12,16 \
+    HY4_GRAPH_RESERVE_MB=2688 \
+    HY4_SCORE_RELAY=on \
+    HY4_ABSORB_PACK_FUSE=on \
+    HY4_LSE_FUSE=off \
+    B12X_W4A16_STABLE_ROUTE_PACK=1 \
+    B12X_CSF_GROUPS_PER_TASK=8

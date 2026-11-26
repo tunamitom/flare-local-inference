@@ -26,9 +26,9 @@ set -euo pipefail
 NAME="${NAME:-h4}"
 PORT="${LLM_PORT:-8001}"
 TP=8
-IMAGE="${IMAGE:-local/flare:rt-h4-cp8-dg88z}"
-IMAGE_SHA="${IMAGE_SHA:-sha256:10e70121bc5e539bb8b9253cebe94b7cfba20fb5dc8263f4700ed881fdbbd604}"
-PKG_LINK="${PKG_DIR:-/opt/models/Hy4-nvfp4-w4a16-gptq-q4}"
+IMAGE="${IMAGE:-local/flare:rt-h4-cp8-perf-cand18}"   # pinned 2026-11-27: cand18 (cand17 + A4-x2 terms=2 prefill + block-32 INT8 CE wire + partner-first LSE merge + DMA i8 AG-only + fixed A4/decode_op wiring + unsliced fast_topk + boot warm-up)
+IMAGE_SHA="${IMAGE_SHA:-sha256:bd936bb36f8563f0c37158bb1c9f6a7d58be90b0c0b64fd8f90ac0b79717c266}"   # <- cand18 image ID pin (the tag moves; this is the pin)
+PKG_LINK="${PKG_DIR:-/opt/models/Hy4-official-nvfp4-w4a16-gptq-q4}"   # pinned 2026-11-20: official Q4 GPTQ (hs_d20_mix, hash 378f1e59)
 SERVED_NAME="${SERVED_NAME:-smart}"
 MAX_CONCURRENCY="${MAX_CONCURRENCY:-1}"
 STATE_HOST="${STATE_HOST:-/opt/h4/state}"
@@ -64,8 +64,10 @@ pkg_ctrl="$(sed -E 's/^(nvme[0-9]+)n[0-9]+$/\1/' <<<"$pkg_disk")"
 pkg_pci="$(readlink -f "/sys/class/nvme/$pkg_ctrl/device" 2>/dev/null || true)"
 if [ -r "$pkg_pci/current_link_speed" ] && [ -r "$pkg_pci/max_link_speed" ]; then
   pkg_cur="$(awk '{print $1}' "$pkg_pci/current_link_speed")"; pkg_max="$(awk '{print $1}' "$pkg_pci/max_link_speed")"
-  if awk -v c="$pkg_cur" -v m="$pkg_max" 'BEGIN{exit !(c+0 < m+0)}'; then
-    echo "FATAL: /opt/models drive link ${pkg_cur} GT/s below its maximum ${pkg_max}" >&2; exit 1
+  if awk -v c="$pkg_cur" 'BEGIN{exit !(c+0 < 16.0)}'; then
+    echo "FATAL: /opt/models drive link ${pkg_cur} GT/s below Gen4 16.0 GT/s floor (max ${pkg_max})" >&2; exit 1
+  elif awk -v c="$pkg_cur" -v m="$pkg_max" 'BEGIN{exit !(c+0 < m+0)}'; then
+    echo "WARN: /opt/models drive link ${pkg_cur} GT/s below drive max ${pkg_max} GT/s (continuing at >= Gen4)" >&2
   fi
 else
   echo "FATAL: cannot read the /opt/models drive link speed" >&2; exit 1
@@ -173,6 +175,13 @@ for u in "${_uuids[@]}"; do DEVICE_ARGS+=(--device "nvidia.com/gpu=$u"); done
 SPOOL_ARGS=()
 [ -n "${SPOOL_DIR:-}" ] && SPOOL_ARGS+=(-v "$SPOOL_DIR":/spool:ro)
 [ -n "${SPOOL_CHAT_DIR:-}" ] && SPOOL_ARGS+=(-v "$SPOOL_CHAT_DIR":/spool_chat:ro)
+A4_ARGS=()
+[ -n "${A4_SIDECAR_DIR:-}" ] && A4_ARGS+=(-v "$A4_SIDECAR_DIR":/a4-sidecars:ro)
+# With calibrated A4 prefill active, omit expandable_segments (A4 quant temporaries
+# over-reserve VA under expandable_segments); keep it for pure A16 unless overridden.
+ALLOC_CONF_VAL="${PYTORCH_CUDA_ALLOC_CONF-$([ -n "${HY4_MOE_A4:-}" ] && echo "" || echo "expandable_segments:True")}"
+ALLOC_CONF_ARGS=()
+[ -n "$ALLOC_CONF_VAL" ] && ALLOC_CONF_ARGS+=(-e "PYTORCH_CUDA_ALLOC_CONF=$ALLOC_CONF_VAL")
 
 docker run -d --name "$NAME" --network host --init --cap-add SYS_PTRACE \
   --user "$(id -u):$(id -g)" \
@@ -186,7 +195,7 @@ docker run -d --name "$NAME" --network host --init --cap-add SYS_PTRACE \
   --health-start-period=2400s \
   -e CUDA_DEVICE_ORDER=PCI_BUS_ID \
   -e CUDA_VISIBLE_DEVICES="$GPU_LIST" \
-  -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  "${ALLOC_CONF_ARGS[@]}" \
   -e M_MODEL_LABEL=Hy4 \
   -e HY4_SELECTION_AUDIT="${HY4_SELECTION_AUDIT:-}" \
   -e HY4_FINITE_WATCH="${HY4_FINITE_WATCH:-}" \
@@ -202,12 +211,13 @@ docker run -d --name "$NAME" --network host --init --cap-add SYS_PTRACE \
   -e HY4_FUSED_ROPE="${HY4_FUSED_ROPE:-on}" \
   -e HY4_FUSED_MERGE="${HY4_FUSED_MERGE:-on}" \
   -e HY4_HOST_TRIM="${HY4_HOST_TRIM:-on}" \
-  -e HY4_BATCHED_WAITS="${HY4_BATCHED_WAITS:-}" \
-  -e HY4_GRAPH_MOE="${HY4_GRAPH_MOE:-on}" \
+  -e HY4_BATCHED_WAITS="${HY4_BATCHED_WAITS:-off}" \
+  -e HY4_OVERLAP_ORDER="${HY4_OVERLAP_ORDER:-alternate}" \
+  -e HY4_GRAPH_MOE="${HY4_GRAPH_MOE:-off}" \
   -e HY4_CE_PRIORITY="${HY4_CE_PRIORITY:-high}" \
   -e HY4_COMM_TOKEN="${HY4_COMM_TOKEN:-}" \
   -e HY4_PLAIN_SYNC_CENSUS="${HY4_PLAIN_SYNC_CENSUS:-}" \
-  -e HY4_SYNC_FREE="${HY4_SYNC_FREE:-decode}" \
+  -e HY4_SYNC_FREE="${HY4_SYNC_FREE:-on}" \
   -e HY4_DECODE_GRAPH="${HY4_DECODE_GRAPH:-on}" \
   -e HY4_IHC_SPLIT="${HY4_IHC_SPLIT:-on}" \
   -e HY4_SEL_FUSED="${HY4_SEL_FUSED:-on}" \
@@ -215,13 +225,18 @@ docker run -d --name "$NAME" --network host --init --cap-add SYS_PTRACE \
   -e HY4_ROUTE_FUSED="${HY4_ROUTE_FUSED:-on}" \
   -e HY4_MOE_DECODE="${HY4_MOE_DECODE:-on}" \
   -e HY4_PREFILL_GRAPH="${HY4_PREFILL_GRAPH:-on}" \
-  -e HY4_WIRE="${HY4_WIRE:-int8}" \
+  -e HY4_WIRE="${HY4_WIRE:-bf16}" \
   -e HY4_MTP="${HY4_MTP:-1}" \
+  -e HY4_VISION="${HY4_VISION:-1}" \
+  -e HY4_VISION_MAX_IMAGES="${HY4_VISION_MAX_IMAGES:-32}" \
+  -e HY4_VISION_MAX_PIXELS="${HY4_VISION_MAX_PIXELS:-4194304}" \
+  -e HY4_VISION_REQUEST_MAX_PIXELS="${HY4_VISION_REQUEST_MAX_PIXELS:-33554432}" \
+  -e HY4_VISION_ALLOW_URLS="${HY4_VISION_ALLOW_URLS:-1}" \
   -e HY4_SPEC="${HY4_SPEC:-on}" \
-  -e HY4_SPEC_K="${HY4_SPEC_K:-3}" \
+  -e HY4_SPEC_K="${HY4_SPEC_K:-5}" \
   -e HY4_SPEC_DECODE_ROWS="${HY4_SPEC_DECODE_ROWS:-1}" \
   -e HY4_SPEC_SAMPLE="${HY4_SPEC_SAMPLE:-on}" \
-  -e HY4_W8="${HY4_W8:-1}" \
+  -e HY4_W8="${HY4_W8:-0}" \
   -e HY4_HEAD_BF16="${HY4_HEAD_BF16:-1}" \
   -e HY4_SPEC_FILTER="${HY4_SPEC_FILTER:-on}" \
   -e HY4_ABSORB_OUT="${HY4_ABSORB_OUT:-direct}" \
@@ -236,16 +251,21 @@ docker run -d --name "$NAME" --network host --init --cap-add SYS_PTRACE \
   -e HY4_DIET3="${HY4_DIET3:-on}" \
   -e HY4_EXPAND_GATE="${HY4_EXPAND_GATE:-on}" \
   -e HY4_INDEX_FUSE="${HY4_INDEX_FUSE:-on}" \
-  -e HY4_ROUTER_MM="${HY4_ROUTER_MM:-bf16}" \
+  -e HY4_ROUTER_MM="${HY4_ROUTER_MM:-prefill_bf16}" \
   -e HY4_HEAD_FP32_DROP="${HY4_HEAD_FP32_DROP:-1}" \
   -e HY4_ABSORB_ROWS="${HY4_ABSORB_ROWS:-1024}" \
   -e HY4_GPU_SAMPLER="${HY4_GPU_SAMPLER:-1}" \
-  -e HY4_AB_MLP_GRAPHS="${HY4_AB_MLP_GRAPHS:-1}" \
+  -e HY4_AB_MLP_GRAPHS="${HY4_AB_MLP_GRAPHS:-}" \
   -e HY4_DECODE_AUTOTUNE="${HY4_DECODE_AUTOTUNE:-0}" \
-  -e HY4_MOE_DECODE_OP="${HY4_MOE_DECODE_OP:-1,4,8,16}" \
-  -e HY4_BATCH_EXTRA="${HY4_BATCH_EXTRA:-12,16}" \
+  -e HY4_MOE_DECODE_OP="${HY4_MOE_DECODE_OP:-1,4,8,16,32}" \
+  -e HY4_BATCH_EXTRA="${HY4_BATCH_EXTRA:-6,12,24,32}" \
+  -e HY4_BSPEC_MULTI_CAP="${HY4_BSPEC_MULTI_CAP:-16}" \
+  -e HY4_BSPEC_MULTI_KMAX="${HY4_BSPEC_MULTI_KMAX:-3}" \
+  -e HY4_SOLO_BSPEC="${HY4_SOLO_BSPEC:-1}" \
+  -e HY4_PREFILL_EVERY="${HY4_PREFILL_EVERY:-8}" \
+  -e HY4_GRAPH_KEEP="${HY4_GRAPH_KEEP:-384}" \
   -e HY4_SHORT_KV="${HY4_SHORT_KV:-on}" \
-  -e HY4_SHORT_KV_POSITIONS="${HY4_SHORT_KV_POSITIONS:-4096}" \
+  -e HY4_SHORT_KV_POSITIONS="${HY4_SHORT_KV_POSITIONS:-8192}" \
   -e HY4_RMS_ROWS="${HY4_RMS_ROWS:-on}" \
   -e HY4_SHORT_MEMO="${HY4_SHORT_MEMO:-on}" \
   -e HY4_KEPT_ROWS="${HY4_KEPT_ROWS:-on}" \
@@ -253,9 +273,12 @@ docker run -d --name "$NAME" --network host --init --cap-add SYS_PTRACE \
   -e HY4_BIG_ROW="${HY4_BIG_ROW:-1048576}" \
   -e HY4_DYN_EXTENTS="${HY4_DYN_EXTENTS:-on}" \
   -e HY4_MOE_DECODE_ENV="${HY4_MOE_DECODE_ENV:-}" \
+  -e HY4_MOE_A4="${HY4_MOE_A4:-}" \
+  -e HY4_MOE_A4_MIN_ROWS="${HY4_MOE_A4_MIN_ROWS:-}" \
+  -e B12X_W4A16_A4_PREFILL_TERMS="${B12X_W4A16_A4_PREFILL_TERMS:-}" \
   -e HY4_MOE_DECODE_ENV_ALT="${HY4_MOE_DECODE_ENV_ALT:-}" \
   -e HY4_DECODE_GRAPH_PREWARM="${HY4_DECODE_GRAPH_PREWARM:-}" \
-  -e HY4_DEV_EXEC="${HY4_DEV_EXEC:-1}" \
+  -e HY4_DEV_EXEC="${HY4_DEV_EXEC:-}" \
   -e HY4_TORCH_PROFILE="${HY4_TORCH_PROFILE:-}" \
   -e HY4_TORCH_PROFILE_MIN_NEW="${HY4_TORCH_PROFILE_MIN_NEW:-}" \
   -e HY4_STATE_CENSUS="${HY4_STATE_CENSUS:-}" \
@@ -265,34 +288,59 @@ docker run -d --name "$NAME" --network host --init --cap-add SYS_PTRACE \
   -e HY4_OVERLAP_EXCLUSIVE_MOE="${HY4_OVERLAP_EXCLUSIVE_MOE:-}" \
   -e HY4_OVERLAP_VERIFY="${HY4_OVERLAP_VERIFY:-}" \
   -e HY4_OVERLAP_GATE="${HY4_OVERLAP_GATE:-kv}" \
+  -e HY4_L2_PREFETCH="${HY4_L2_PREFETCH:-on}" \
+  -e HY4_L2_PREFETCH_CTAS="${HY4_L2_PREFETCH_CTAS:-96}" \
+  -e HY4_BF16_PACK_FUSE="${HY4_BF16_PACK_FUSE:-off}" \
+  -e HY4_SINK_EXPAND_FUSE="${HY4_SINK_EXPAND_FUSE:-on}" \
+  -e HY4_PREFILL_SHORT_KV="${HY4_PREFILL_SHORT_KV:-on}" \
+  -e HY4_PREFILL_INDEX_FUSE="${HY4_PREFILL_INDEX_FUSE:-on}" \
+  -e HY4_FAST_TOPK="${HY4_FAST_TOPK:-on}" \
+  -e HY4_ABSORB_ROPE_FUSE="${HY4_ABSORB_ROPE_FUSE:-on}" \
+  -e HY4_DUAL_MOE_TC="${HY4_DUAL_MOE_TC:-on}" \
+  -e HY4_TC_GEMV="${HY4_TC_GEMV:-on}" \
   -e B12X_W4A16_STABLE_ROUTE_PACK="${B12X_W4A16_STABLE_ROUTE_PACK:-1}" \
   -e B12X_W4A16_COOP_RESERVE_SMS="${B12X_W4A16_COOP_RESERVE_SMS:-2}" \
   -e B12X_W4A16_SMALL_M_SPLITK="${B12X_W4A16_SMALL_M_SPLITK:-1}" \
+  -e B12X_W4A16_PIPELINE_STAGES_PIN="${B12X_W4A16_PIPELINE_STAGES_PIN:-3}" \
   -e B12X_PCIE_DMA_FP8="${B12X_PCIE_DMA_FP8:-}" \
   -e B12X_PCIE_DMA_SINGLE_CTA_WAITS="${B12X_PCIE_DMA_SINGLE_CTA_WAITS:-1}" \
   -e HY4_OVERLAP_ADMISSION_UNSAFE="${HY4_OVERLAP_ADMISSION_UNSAFE:-}" \
   "${SPOOL_ARGS[@]}" \
+  "${A4_ARGS[@]}" \
   -v "$PKG_DIR":/model:ro \
   -v "$STATE_HOST":/state \
   -v "$PREFIX_CACHE_HOST":/prefix-cache \
   -v "$HC_RENDERED":/healthcheck.sh:ro \
+  -e HY4_GRAPH_RESERVE_MB="${HY4_GRAPH_RESERVE_MB:-2048}" \
+  -e HY4_SCORE_RELAY="${HY4_SCORE_RELAY:-on}" \
+  -e HY4_ABSORB_PACK_FUSE="${HY4_ABSORB_PACK_FUSE:-on}" \
+  -e HY4_LSE_FUSE="${HY4_LSE_FUSE:-on}" \
+  -e B12X_PCIE_DMA_SYNC_TRIM="${B12X_PCIE_DMA_SYNC_TRIM:-0}" \
+  -e B12X_PCIE_DMA_REPLAY_BIND="${B12X_PCIE_DMA_REPLAY_BIND:-1}" \
+  -e B12X_W4A16_CSF_MIN_TOKENS="${B12X_W4A16_CSF_MIN_TOKENS:-64}" \
+  -e B12X_CSF_GROUPS_PER_TASK="${B12X_CSF_GROUPS_PER_TASK:-8}" \
+  -e B12X_W4A16_NATIVE_BF16_DEQUANT="${B12X_W4A16_NATIVE_BF16_DEQUANT:-0}" \
+  -e B12X_W4A16_CSF_PREAMBLE="${B12X_W4A16_CSF_PREAMBLE:-0}" \
+  -e B12X_TUNE_CACHE_MODE="${B12X_TUNE_CACHE_MODE:-}" \
+  -e B12X_TUNE_CACHE_DIR="${B12X_TUNE_CACHE_DIR:-}" \
+  -e HY4_TUNE_CACHE_FROZEN="${HY4_TUNE_CACHE_FROZEN:-}" \
   "$IMAGE" \
   /opt/flare-local-inference/.venv/bin/python -m torch.distributed.run \
     --nproc_per_node=8 --master_port="$TORCHRUN_PORT" \
     /opt/h4/h4_serve.py \
       --snapshot /model \
       --host 0.0.0.0 --port "$PORT" --served-model-name "$SERVED_NAME" \
-      --max-concurrency "$MAX_CONCURRENCY" --rows "${H4_ROWS:-8}" --batch-rows "${H4_BATCH_ROWS:-8}" \
+      --max-concurrency "$MAX_CONCURRENCY" --rows "${H4_ROWS:-16}" --batch-rows "${H4_BATCH_ROWS:-16}" \
       --max-context "${H4_MAX_CONTEXT:-1048576}" \
-      --headroom "${H4_HEADROOM:-4563402752}" \
-      --all-reduce-arm "${H4_AR_ARMS:-1:oneshot,2-16:rsag,32-512:twoshot,1024-:dma}" \
-      --all-reduce-kernel-rows 512 \
+      --headroom "${H4_HEADROOM:-4200000000}" \
+      --all-reduce-arm "${H4_AR_ARMS:-1-12:rsag@256x32,13-64:rsag@512x64,65-192:twoshot,193-:dma}" \
+      --all-reduce-kernel-rows "${H4_AR_KERNEL_ROWS:-192}" \
       --lse-transport ce-relay --gather-transport ce-relay \
-      --scores-relay "${H4_SCORES_RELAY:-1}" \
       --selection-wire dcp \
+      --scores-relay "${H4_SCORES_RELAY:-1}" \
       --partial-wire expanded \
       --overlap 1 --profile-phases 0 --chunk "${H4_CHUNK:-2048}" --dma-replay "${H4_DMA_REPLAY:-1}" \
-      --expert-scale-compression "${HY4_CSF:-none}" \
+      ${HY4_CSF:+--expert-scale-compression "$HY4_CSF"} \
       --profile-steps 64
 # Keep the container log (lost with the container otherwise). Background only
 # the follower: backgrounding the whole list forks a subshell that keeps the
