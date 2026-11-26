@@ -1354,7 +1354,7 @@ class Hy4LayerAttention:
             if in_decode_scope(flat, max_rows=8):
                 from .fused_ops import tc_gemv_linear
 
-                out = tc_gemv_linear(flat, o_proj, split_k=2 if int(flat.shape[0]) >= 6 else 1)
+                out = tc_gemv_linear(flat, o_proj, split_k=1)
                 if out is not None:
                     return out
         return flat @ o_proj.T
@@ -1409,7 +1409,7 @@ class Hy4LayerAttention:
             if in_decode_scope(flat, max_rows=8):
                 from .fused_ops import tc_gemv_linear
 
-                out = tc_gemv_linear(flat, o_proj, split_k=2 if int(flat.shape[0]) >= 6 else 1)
+                out = tc_gemv_linear(flat, o_proj, split_k=1)
                 if out is not None:
                     return out
         return flat @ o_proj.T
