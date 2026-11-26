@@ -103,19 +103,65 @@ def rotate_half_interleaved(x):
     return torch.stack((-x2, x1), dim=-1).flatten(-2)
 
 
-def apply_interleaved_rope(x, positions, *, rope_dim, theta):
+def _resolve_mrope_section(rope_dim, mrope_section=None):
+    """Resolve 3-axis M-RoPE pair counts summing to `rope_dim // 2` (`(12, 10, 10)` at 64)."""
+    half = int(rope_dim) // 2
+    if mrope_section is not None:
+        sec = tuple(int(v) for v in mrope_section)
+        if len(sec) != 3:
+            raise ValueError(f"mrope_section must have 3 entries, got {mrope_section!r}")
+        if sum(sec) != half:
+            raise ValueError(f"mrope_section {sec} must sum to rope_dim // 2 = {half}")
+        return sec
+    third = half // 3
+    return (half - 2 * third, third, third)
+
+
+def apply_interleaved_rope(x, positions, *, rope_dim, theta, mrope_section=None):
     """Interleaved rotary embedding on the LAST `rope_dim` dims of `x`.
 
     The checkpoint stores the rotary block last (`torch.split(x,
     [dim - rope_dim, rope_dim])` in the witness) with consecutive rotary
     pairs, so the rotation is the GPT-J adjacent-pair form. `positions` is
-    int/long per row. Matches `dsa_indexer.rope.apply_indexer_rope` at
-    width 128 (checked in `tests/recipes/test_hy4_decoder_body.py`).
+    1-D `[T]` for standard RoPE or 2-D `[3, T]` (T, H, W) for interleaved
+    3D M-RoPE. Matches `dsa_indexer.rope.apply_indexer_rope` at width 128
+    (checked in `tests/recipes/test_hy4_decoder_body.py`).
     """
     if rope_dim <= 0 or rope_dim % 2:
         raise ValueError("rope_dim must be a positive even number")
     if x.shape[-1] < rope_dim:
         raise ValueError("rotary block exceeds the input width")
+    if positions.ndim == 2:
+        if int(positions.shape[0]) != 3:
+            raise ValueError(f"M-RoPE expects [3, T] positions, got {tuple(positions.shape)}")
+        sec = _resolve_mrope_section(rope_dim, mrope_section)
+        if x.is_cuda:
+            from .runtime import SWITCHES
+
+            if SWITCHES.get("fused_rope") == "on":
+                from .fused_ops import mrope_interleaved
+
+                return mrope_interleaved(
+                    x, positions, rope_dim=rope_dim, theta=theta, mrope_section=sec
+                )
+        _, s1, s2 = sec
+        pe = x[..., x.shape[-1] - rope_dim:]
+        half = rope_dim // 2
+        inv_freq = 1.0 / (theta ** (torch.arange(0, rope_dim, 2, device=x.device, dtype=torch.float32) / rope_dim))
+        pairs = torch.arange(half, device=x.device)
+        axis = torch.zeros(half, dtype=torch.long, device=x.device)
+        axis[(pairs < 3 * s1) & ((pairs % 3) == 1)] = 1
+        axis[(pairs < 3 * s2) & ((pairs % 3) == 2)] = 2
+        pos_per_pair = positions[axis].transpose(0, 1).float()  # [T, half]
+        freqs = pos_per_pair * inv_freq.reshape(1, -1)
+        angles = freqs.repeat_interleave(2, dim=-1)
+        cos, sin = angles.cos(), angles.sin()
+        while cos.ndim < pe.ndim:
+            cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+        rotated = pe.float() * cos + rotate_half_interleaved(pe.float()) * sin
+        out = x.clone()
+        out[..., x.shape[-1] - rope_dim:] = rotated.to(x.dtype)
+        return out
     if x.is_cuda:
         from .runtime import SWITCHES
 
@@ -293,6 +339,8 @@ class Hy4LayerAttention:
         self.kv_lora = c["kv_lora_rank"]
         self.v_head = c["v_head_dim"]
         self.rope_theta = c["rope_parameters"]["rope_theta"]
+        raw_section = c["rope_parameters"].get("mrope_section")
+        self.mrope_section = tuple(int(v) for v in raw_section) if raw_section is not None else None
         self.scaling = c["qk_head_dim"] ** -0.5  # rope_type default: no mscale
         # `kv_b_proj` rows are PER HEAD, `[key qk_nope; value v]` (reference
         # `expand_kv`, modeling_hy_v4_patched.py:431-434: `kv_b_proj(x).view(B,
@@ -324,11 +372,13 @@ class Hy4LayerAttention:
         w = self.weights
         q_resid = rms_norm(x @ w.q_a_proj.T, w.q_a_norm, self.config.text["rms_norm_eps"])
         q = (q_resid @ w.q_b_proj.T).view(-1, self.heads, self.qk_nope + self.qk_rope)
-        q = apply_interleaved_rope(q, positions, rope_dim=self.qk_rope, theta=self.rope_theta)
+        q = apply_interleaved_rope(q, positions, rope_dim=self.qk_rope, theta=self.rope_theta,
+                                   mrope_section=self.mrope_section)
         compressed = x @ w.kv_a_proj.T
         kv_pass, k_rot = compressed[:, :self.kv_lora], compressed[:, self.kv_lora:]
         k_pass = rms_norm(kv_pass, w.kv_a_norm, self.config.text["rms_norm_eps"])
-        k_rot = apply_interleaved_rope(k_rot, positions, rope_dim=self.qk_rope, theta=self.rope_theta)
+        k_rot = apply_interleaved_rope(k_rot, positions, rope_dim=self.qk_rope, theta=self.rope_theta,
+                                       mrope_section=self.mrope_section)
         latent = torch.cat((k_pass, k_rot), dim=-1)  # [rows, kv_lora + rope] — the cache record
         if not absorb:
             return q_resid, q, latent
@@ -418,17 +468,19 @@ class Hy4LayerAttention:
         if q_flat is None:
             q_flat = q_resid @ w.q_b_proj.T
         q = q_flat.view(-1, self.heads, self.qk_nope + self.qk_rope)
+        is_mrope = positions.ndim == 2
         glue = x.is_cuda and diet("diet_glue") and _fused_norm_rope()
         q_out = None
-        if absorb and x.is_cuda and diet("diet_absorb") and _fused_norm_rope():
+        if not is_mrope and absorb and x.is_cuda and diet("diet_absorb") and _fused_norm_rope():
             # round 15: W_UK straight into the absorbed query's latent columns,
             # the rope block rotated straight into its last columns (no cat)
             q_out = self._absorb_into(q, positions)
         else:
-            q = apply_interleaved_rope(q, positions, rope_dim=self.qk_rope, theta=self.rope_theta)
+            q = apply_interleaved_rope(q, positions, rope_dim=self.qk_rope, theta=self.rope_theta,
+                                       mrope_section=self.mrope_section)
         kv_pass, k_rot = kv_raw[:, :self.kv_lora], kv_raw[:, self.kv_lora:]
         latent = None
-        if glue and diet("diet3") and (diet("rms_tree") or diet("rms_rows")):
+        if not is_mrope and glue and diet("diet3") and (diet("rms_tree") or diet("rms_rows")):
             # round 15 + RO=1: latent row (RMSNorm + interleaved RoPE) in one launch
             from .fused_ops import latent_prep
 
@@ -438,18 +490,26 @@ class Hy4LayerAttention:
             pass
         elif glue:
             # round 15: k_pass and k_rot written straight into the latent row (no cat)
-            from .fused_ops import rms_norm as fused_rms_norm, rope_interleaved
+            from .fused_ops import mrope_interleaved, rms_norm as fused_rms_norm, rope_interleaved
 
             latent = torch.empty((kv_raw.shape[0], self.kv_lora + self.qk_rope),
                                  dtype=kv_raw.dtype, device=kv_raw.device)
             fused_rms_norm(kv_pass, w.kv_a_norm, self.config.text["rms_norm_eps"],
                            out=latent[:, :self.kv_lora])
-            rope_interleaved(k_rot, positions, rope_dim=self.qk_rope, theta=self.rope_theta,
-                             out=latent[:, self.kv_lora:])
+            if is_mrope:
+                mrope_interleaved(
+                    k_rot, positions, rope_dim=self.qk_rope, theta=self.rope_theta,
+                    mrope_section=_resolve_mrope_section(self.qk_rope, self.mrope_section),
+                    out=latent[:, self.kv_lora:],
+                )
+            else:
+                rope_interleaved(k_rot, positions, rope_dim=self.qk_rope, theta=self.rope_theta,
+                                 out=latent[:, self.kv_lora:])
         else:
             k_pass = rms_norm(kv_pass, w.kv_a_norm, self.config.text["rms_norm_eps"])
             k_rot = apply_interleaved_rope(k_rot, positions, rope_dim=self.qk_rope,
-                                           theta=self.rope_theta)
+                                           theta=self.rope_theta,
+                                           mrope_section=self.mrope_section)
             latent = torch.cat((k_pass, k_rot), dim=-1)
         if q_out is None:
             q_out = q if not absorb else self.absorb_queries(q)
@@ -807,7 +867,8 @@ class Hy4LayerAttention:
                         k_raw = tc_gemv_linear(x, wk, split_k=12)
                 if k_raw is None:
                     k_raw = x @ wk.T
-        if k_raw.is_cuda and diet("diet3") and _fused_norm_rope():
+        is_mrope = positions.ndim == 2
+        if not is_mrope and k_raw.is_cuda and diet("diet3") and _fused_norm_rope():
             # round 15: .float(), the LayerNorm (ATen's own mean / Welford trees)
             # and the rope in one launch for the decode family's few rows
             from .fused_ops import index_key_prep
@@ -821,7 +882,7 @@ class Hy4LayerAttention:
         k = k_raw.float()
         k = layer_norm(k, iw.k_norm_weight, iw.k_norm_bias, self.config.text["rms_norm_eps"])
         return apply_interleaved_rope(k, positions, rope_dim=self.config.text["qk_rope_head_dim"],
-                                     theta=self.rope_theta)
+                                      theta=self.rope_theta, mrope_section=self.mrope_section)
 
     def select(self, x, q_resid, positions, visible, key_table, slot_base):
         """Write this layer's top-k selection into its IndexCache cell.
@@ -897,7 +958,8 @@ class Hy4LayerAttention:
         if count > block:
             parts = [self.local_candidates(
                 x[start:start + block], q_resid[start:start + block],
-                positions[start:start + block], visible[start:start + block], key_table,
+                positions[:, start:start + block] if positions.ndim == 2 else positions[start:start + block],
+                visible[start:start + block], key_table,
                 slot_base[start:start + block], world=world, rank=rank, sorted=sorted)
                 for start in range(0, count, block)]
             return (torch.cat([values for values, _ in parts]),
@@ -1004,21 +1066,36 @@ class Hy4LayerAttention:
                 if int(slot_base.min()) == b0 and int(slot_base.max()) == b0:
                     prefill_base = b0
         want_prefill = prefill_base is not None
+        is_mrope = positions.ndim == 2
         if q.is_cuda and q.dtype == torch.bfloat16 and diet("diet2") and _fused_norm_rope():
-            from .fused_ops import rope_interleaved
+            from .fused_ops import mrope_interleaved, rope_interleaved
 
+            idx_rope_dim = c["qk_rope_head_dim"]
             if want_small or want_prefill:
                 # Fused scorers consume BF16 queries directly — skip the FP32 alloc/cast.
-                q = rope_interleaved(q, positions, rope_dim=c["qk_rope_head_dim"],
-                                     theta=self.rope_theta)
+                if is_mrope:
+                    q = mrope_interleaved(
+                        q, positions, rope_dim=idx_rope_dim, theta=self.rope_theta,
+                        mrope_section=_resolve_mrope_section(idx_rope_dim, self.mrope_section),
+                    )
+                else:
+                    q = rope_interleaved(q, positions, rope_dim=idx_rope_dim,
+                                         theta=self.rope_theta)
             else:
                 # round 15: the rope stores its BF16-rounded result as FP32 (= rope, then .float())
-                q = rope_interleaved(q, positions, rope_dim=c["qk_rope_head_dim"],
-                                     theta=self.rope_theta,
-                                     out=torch.empty(q.shape, dtype=torch.float32, device=q.device))
+                out_f32 = torch.empty(q.shape, dtype=torch.float32, device=q.device)
+                if is_mrope:
+                    q = mrope_interleaved(
+                        q, positions, rope_dim=idx_rope_dim, theta=self.rope_theta,
+                        mrope_section=_resolve_mrope_section(idx_rope_dim, self.mrope_section),
+                        out=out_f32,
+                    )
+                else:
+                    q = rope_interleaved(q, positions, rope_dim=idx_rope_dim,
+                                         theta=self.rope_theta, out=out_f32)
         else:
             q = apply_interleaved_rope(q, positions, rope_dim=c["qk_rope_head_dim"],
-                                       theta=self.rope_theta)
+                                       theta=self.rope_theta, mrope_section=self.mrope_section)
         if want_small:
             # round 16 (numerics class): weights + scores + relu + head sum + mask
             # in two launches straight from the BF16 key segment

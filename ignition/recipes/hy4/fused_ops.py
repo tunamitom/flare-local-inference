@@ -22,7 +22,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-__all__ = ["dequant_rows_int8", "dequant_slots_int8", "ihc_post_pre_split", "quant_rows_int8", "moe_route", "scores_only_select", "merge_head_major", "rms_norm", "rope_interleaved", "sigmoid_gate", "swiglu_f32", "store_owned_rows", "candidate_pick", "rms_norm_tree", "index_key_prep", "latent_prep", "expand_gate", "index_scores_fused", "index_scores_prefill_fused", "quant_owner_blocks_int8", "lse_switch_merge_int8", "lse_final_merge_int8", "copy_slots_bf16_head_major", "lse_switch_merge_bf16", "lse_final_merge_bf16", "prefetch_weight_l2", "dfly_build_sparse_indices"]
+__all__ = ["dequant_rows_int8", "dequant_slots_int8", "ihc_post_pre_split", "quant_rows_int8", "moe_route", "scores_only_select", "merge_head_major", "rms_norm", "rope_interleaved", "mrope_interleaved", "sigmoid_gate", "swiglu_f32", "store_owned_rows", "candidate_pick", "rms_norm_tree", "index_key_prep", "latent_prep", "expand_gate", "index_scores_fused", "index_scores_prefill_fused", "quant_owner_blocks_int8", "lse_switch_merge_int8", "lse_final_merge_int8", "copy_slots_bf16_head_major", "lse_switch_merge_bf16", "lse_final_merge_bf16", "prefetch_weight_l2", "dfly_build_sparse_indices"]
 
 _INV_FREQ = {}
 
@@ -96,6 +96,85 @@ def rope_interleaved(x, positions, *, rope_dim, theta, out=None):
     pos = positions.reshape(-1)
     _rope_kernel[(n,)](flat, out, pos, inv, flat.stride(0), flat.stride(1), D, heads, out_stride,
                        ROPE=int(rope_dim), BLOCK_D=triton.next_power_of_2(D))
+    return out
+
+
+@triton.jit
+def _mrope_kernel(x_ptr, out_ptr, pos_ptr, inv_ptr, stride_n, stride_d, D, HEADS, out_stride_n,
+                  pos_stride_axis, pos_stride_tok,
+                  ROPE: tl.constexpr, BLOCK_D: tl.constexpr,
+                  S1: tl.constexpr, S2: tl.constexpr):
+    """Interleaved 3D M-RoPE (`mrope_interleaved=True`, e.g. section `[12, 10, 10]`).
+
+    Uses the identical libdevice rounding as `_rope_kernel`, selecting T (axis 0),
+    H (axis 1: pairs `1, 4, ..., 3*S1-2`), or W (axis 2: pairs `2, 5, ..., 3*S2-1`)
+    per rotary pair. Bit-identical to `_rope_kernel` whenever `pos_t == pos_h == pos_w`.
+    """
+    n = tl.program_id(0)
+    row = n // HEADS
+    offs = tl.arange(0, BLOCK_D)
+    live = offs < D
+    x = tl.load(x_ptr + n * stride_n + offs * stride_d, mask=live, other=0.0)
+    start = D - ROPE
+    j = offs - start
+    rot = live & (offs >= start)
+    jj = tl.where(rot, j, 0)
+    pair = jj // 2
+    even = (jj % 2) == 0
+    pos_t = tl.load(pos_ptr + row * pos_stride_tok).to(tl.float32)
+    pos_h = tl.load(pos_ptr + pos_stride_axis + row * pos_stride_tok).to(tl.float32)
+    pos_w = tl.load(pos_ptr + 2 * pos_stride_axis + row * pos_stride_tok).to(tl.float32)
+    is_h = (pair < 3 * S1) & ((pair % 3) == 1)
+    is_w = (pair < 3 * S2) & ((pair % 3) == 2)
+    pos = tl.where(is_h, pos_h, tl.where(is_w, pos_w, pos_t))
+    inv = tl.load(inv_ptr + pair, mask=rot, other=0.0)
+    angle = libdevice.mul_rn(pos, inv)
+    c = libdevice.cos(angle)
+    s = libdevice.sin(angle)
+    partner = tl.where(even, offs + 1, offs - 1)
+    xp = tl.load(x_ptr + n * stride_n + partner * stride_d, mask=rot, other=0.0).to(tl.float32)
+    xf = x.to(tl.float32)
+    other = tl.where(even, -xp, xp)
+    r = libdevice.add_rn(libdevice.mul_rn(xf, c), libdevice.mul_rn(other, s))
+    y = tl.where(rot, r.to(x_ptr.dtype.element_ty).to(out_ptr.dtype.element_ty),
+                 x.to(out_ptr.dtype.element_ty))
+    tl.store(out_ptr + n * out_stride_n + offs, y, mask=live)
+
+
+def mrope_interleaved(x, positions, *, rope_dim, theta, mrope_section=(12, 10, 10), out=None):
+    """Interleaved 3D M-RoPE on the last `rope_dim` dims of `x` for `[3, T]` positions."""
+    if positions.ndim != 2 or int(positions.shape[0]) != 3:
+        raise ValueError(f"mrope_interleaved expects [3, T] positions, got {tuple(positions.shape)}")
+    s0, s1, s2 = (int(v) for v in mrope_section)
+    if s0 + s1 + s2 != int(rope_dim) // 2:
+        raise ValueError(
+            f"mrope_section {mrope_section} must sum to rope_dim // 2 = {int(rope_dim) // 2}"
+        )
+    D = int(x.shape[-1])
+    rows = int(positions.shape[1])
+    lead = x.shape[:-1]
+    n = 1
+    for v in lead:
+        n *= int(v)
+    if n % max(rows, 1):
+        raise ValueError("mrope rows must cover the positions")
+    heads = n // rows if rows else 1
+    flat = x if x.dim() == 2 else x.reshape(n, D)
+    if out is None:
+        out = torch.empty(lead + (D,), dtype=x.dtype, device=x.device)
+        out_stride = D
+    else:
+        out_stride = _even_row_stride(out, lead + (D,), out.dtype)
+        if out.dtype != x.dtype and not (x.dtype == torch.bfloat16 and out.dtype == torch.float32):
+            raise ValueError("mrope out dtype: the input's, or FP32 from BF16")
+    if n == 0:
+        return out
+    inv = _inv_freq(rope_dim, theta, x.device)
+    _mrope_kernel[(n,)](
+        flat, out, positions, inv, flat.stride(0), flat.stride(1), D, heads, out_stride,
+        positions.stride(0), positions.stride(1),
+        ROPE=int(rope_dim), BLOCK_D=triton.next_power_of_2(D), S1=s1, S2=s2,
+    )
     return out
 
 

@@ -229,6 +229,7 @@ class Hy4ModelWeights:
     layers: tuple
     draft: object | None = None  # `mtp.MtpBlock` when legacy MTP is prepared
     dfly: object | None = None   # `dfly.DflyBlock` when DFly2 is prepared
+    vision: object | None = None  # `vision.Hy4VisionTower` when vision is loaded
     used_names: frozenset = frozenset()
     _prepared: dict = field(default_factory=dict)  # GPU session wiring
 
@@ -268,7 +269,8 @@ class Hy4ModelWeights:
                 for sub in vars(item).values():
                     visit(sub)
 
-        visit((self.embed, self.norm, self.head, self.hc_head, self.layers, self.draft, self.dfly))
+        visit((self.embed, self.norm, self.head, self.hc_head, self.layers, self.draft, self.dfly,
+               self.vision))
         return total
 
 
@@ -288,6 +290,14 @@ class _Builder:
     def norm(self, name, width):
         self.take(name)
         return self.loader.load_norm(name, width)
+
+    def tensor(self, name, shape, *, extent=None, dtype=None):
+        """Load an arbitrary-rank tensor with exact full-shape validation and optional slicing."""
+        self.take(name)
+        source = self.loader._sources[name]
+        if tuple(source.shape) != tuple(shape):
+            raise ValueError(f"{name}: expected shape {shape}, checkpoint has {tuple(source.shape)}")
+        return self.loader.load_tensor(name, dtype=dtype, extent=extent)
 
     def fp32(self, name, shape, *, dtype=torch.float32):
         """One do-not-quantize-floor tensor, loaded FP32 with its exact shape."""
@@ -567,7 +577,7 @@ def _moe_state(builder, prefix, *, dense=False):
                     device=loader.device, packed_input=packed_moe)
 
 
-def build_model_state(loader, config, sharding, *, selections, mtp=True):
+def build_model_state(loader, config, sharding, *, selections, mtp=True, vision=False):
     """Construct one rank's Hy4 body from the loader's selected tensors.
 
     `selections` maps layer id -> `SelectionCell` (the IndexCache shared-selection
@@ -618,8 +628,13 @@ def build_model_state(loader, config, sharding, *, selections, mtp=True):
         from .dfly import DflyBlock
 
         dfly = DflyBlock.build(builder)
+    vision_tower = None
+    if vision and config.has_vision:
+        from .vision import Hy4VisionTower
+
+        vision_tower = Hy4VisionTower.build(builder)
     builder.finish(set(loader._selected_names()))
     return Hy4ModelWeights(
         config=config, sharding=sharding, device=loader.device, embed=embed, norm=norm, head=head,
-        hc_head=hc_head, layers=tuple(layers), draft=draft, dfly=dfly,
+        hc_head=hc_head, layers=tuple(layers), draft=draft, dfly=dfly, vision=vision_tower,
         used_names=frozenset(builder.used))

@@ -715,6 +715,8 @@ class Hy4Decoder:
         self.collectives = collectives
         self._row_lengths = {}
         self._draft_positions = {}
+        self._rope_deltas = {}
+        self._rope_deltas_dev = torch.zeros((cache.rows + 1,), dtype=torch.long, device=self.device)
         self.trace = []          # the wiring trace the W7 gates read
         self.plan_book = None    # the `KernelPlanBook` (bound by wire_operators)
         self._mla_scratch_pool = {}  # Patch C: shared sparse-MLA scratch per rank
@@ -970,7 +972,7 @@ class Hy4Decoder:
         return hidden, attended, selected
 
     def _draft_cp(self, next_tokens, prev_hidden, positions, rows, cache, *, call_shape=None,
-                  visible_max=None, static_slots=None, embeds=None):
+                  visible_max=None, static_slots=None, embeds=None, rope_positions=None):
         """consult18 P4: the MTP draft block under context + tensor parallelism.
 
         The same map as `MtpBlock.forward` with the target layers' distributed
@@ -1008,9 +1010,12 @@ class Hy4Decoder:
             # consult18 P4 draft graphs: predicated owned writes (device slots).
             kept, slot, safe = static_slots
             cache.begin_forward_static(token_rows, positions, slot=slot, safe=safe, kept=kept)
+        eff_rope_pos = (rope_positions if rope_positions is not None
+                        else self._default_rope_positions(positions, token_rows))
         try:
             attn_out = self._attention(layer, x, positions, token_rows, visible,
-                                       call_shape=call_shape, visible_max=visible_max)
+                                       call_shape=call_shape, visible_max=visible_max,
+                                       rope_positions=eff_rope_pos)
         finally:
             _l2_prefetch_join(self.device)
             if static_slots is not None:
@@ -1071,14 +1076,15 @@ class Hy4Decoder:
 
     def _dfly_attention(self, layer, x, positions, token_rows, rows_t, anchors, *,
                         query_width, call_shape, bypass_short=False, bypass_cp=False,
-                        pad_entries=0, write_positions=None):
+                        pad_entries=0, write_positions=None, rope_positions=None):
         """One DFly2 layer's attention over target KV + tapped top-k + causal block."""
         attn = layer.attention
         attn._active_call_shape = call_shape
         kv_layer = layer.target_kv_layer
         world = int(getattr(self.collectives, "world_size", 1))
         rank = int(getattr(self.collectives, "rank", 0))
-        bundle = attn.project_packed(x, positions, absorb=True, with_index_keys=False)
+        rope_pos = positions if rope_positions is None else rope_positions
+        bundle = attn.project_packed(x, rope_pos, absorb=True, with_index_keys=False)
         q_local, latent = bundle.q, bundle.latent
         write_pos = positions if write_positions is None else write_positions
         self.cache.write_latent(kv_layer, token_rows, write_pos, latent)
@@ -1129,7 +1135,8 @@ class Hy4Decoder:
                    bypass_short=False, bypass_cp=False,
                    sample=False, filtered=False, inv_temp=None, top_k=None, top_p=None,
                    noise_q=None, q_out=None, greedy_mask=None,
-                   pad_rows=None, pad_positions=None, write_positions=None):
+                   pad_rows=None, pad_positions=None, write_positions=None,
+                   rope_positions=None):
         """Run one DFly2 block forward + `k` hidden-correction steps -> `(drafts [B, k], z [B, k+1, H])`.
 
         `bonus_tokens` `[B]` is each request's newly sampled anchor token at
@@ -1186,6 +1193,9 @@ class Hy4Decoder:
         h = torch.cat((live_h, h[bs * W:]), dim=0) if pad_entries > 0 else live_h
         write_pos = (positions if write_positions is None
                      else write_positions.to(device=self.device, dtype=torch.long).reshape(total_q))
+        eff_rope_pos = (rope_positions.to(device=self.device, dtype=torch.long).reshape(total_q)
+                        if rope_positions is not None
+                        else self._default_rope_positions(positions, token_rows))
         if static_slots is not None:
             kept, slot, safe = static_slots
             self.cache.begin_forward_static(
@@ -1201,7 +1211,8 @@ class Hy4Decoder:
                     layer, x, positions, token_rows, rows_t, anchors_t,
                     query_width=W, call_shape=call_shape,
                     bypass_short=bypass_short, bypass_cp=bypass_cp,
-                    pad_entries=pad_entries, write_positions=write_pos)
+                    pad_entries=pad_entries, write_positions=write_pos,
+                    rope_positions=eff_rope_pos)
                 dfly_mlp_w = getattr(layer.mlp, "weights", None)
                 if dfly_mlp_w is not None and getattr(dfly_mlp_w, "gate_up_proj", None) is not None:
                     _l2_prefetch_fork(dfly_mlp_w.gate_up_proj, total_q)
@@ -1267,7 +1278,7 @@ class Hy4Decoder:
         return torch.stack(drafts, dim=1), z
 
     def forward(self, token_ids, *, request_rows=None, state=None, return_hidden=False,
-                call_shape=None, logits_rows="all"):
+                call_shape=None, logits_rows="all", rope_positions=None, mm_embeds=None):
         """The real body loop: iHC streams -> 78 gated sparse-MLA layers -> head.
 
         Returns FP32 logits over this rank's vocabulary shard. `request_rows`
@@ -1314,16 +1325,18 @@ class Hy4Decoder:
             try:
                 return self._forward_body(token_ids, request_rows=request_rows, state=state,
                                           return_hidden=return_hidden, call_shape=call_shape,
-                                          logits_rows=logits_rows)
+                                          logits_rows=logits_rows,
+                                          rope_positions=rope_positions, mm_embeds=mm_embeds)
             finally:
                 torch.cuda.set_sync_debug_mode(previous)
                 _sync_site_reporter.uninstall()
         return self._forward_body(token_ids, request_rows=request_rows, state=state,
                                   return_hidden=return_hidden, call_shape=call_shape,
-                                  logits_rows=logits_rows)
+                                  logits_rows=logits_rows,
+                                  rope_positions=rope_positions, mm_embeds=mm_embeds)
 
     def _forward_body(self, token_ids, *, request_rows, state, return_hidden, call_shape,
-                      logits_rows):
+                      logits_rows, rope_positions=None, mm_embeds=None):
         TIMER.forward_begin(call_shape.name)   # W29: no-op unless --profile-steps armed
         rows = self._rows(token_ids, request_rows)
         # consult18 P1/P2: a single-row forward can run sync-free — positions,
@@ -1334,17 +1347,19 @@ class Hy4Decoder:
         on_device = token_ids.is_cuda or getattr(self, "_sync_free_on_cpu", False)  # CPU: tests
         mode = SWITCHES.get("sync_free")
         graphs = getattr(self, "decode_graphs", None)
+        has_custom_mm = rope_positions is not None or mm_embeds is not None
         one_row = (getattr(self, "_sync_free_allowed", True) and on_device
                    and int(token_ids.shape[0]) == 1
                    and (request_rows is None or len(request_rows) == 1)
                    and not (token_ids.is_cuda and torch.cuda.is_current_stream_capturing()))
         tail_graph = False
-        if (one_row and graphs is not None and SWITCHES.get("prefill_graph") == "on"
+        if (one_row and not has_custom_mm and graphs is not None
+                and SWITCHES.get("prefill_graph") == "on"
                 and int(token_ids.shape[1]) > 1):
             row_id = 0 if request_rows is None else int(request_rows[0])
-            tail_graph = graphs.accepts_tail(
+            tail_graph = (self.rope_delta_of(row_id) == 0 and graphs.accepts_tail(
                 token_ids, row=row_id, start=int(getattr(self, "_row_lengths", {}).get(row_id, 0)),
-                call_shape=call_shape, state=state, return_hidden=return_hidden)
+                call_shape=call_shape, state=state, return_hidden=return_hidden))
         sync_free = one_row and (tail_graph or mode == "on"
                                  or (mode == "decode" and int(token_ids.shape[1]) == 1))
         if sync_free:
@@ -1376,7 +1391,8 @@ class Hy4Decoder:
                 if tail_hidden is not None:
                     result = (result, *tail_hidden)
                 flags = [flag]
-            elif (graphs is not None and SWITCHES.get("decode_graph") == "on"
+            elif (not has_custom_mm and graphs is not None
+                    and SWITCHES.get("decode_graph") == "on"
                     and graphs.accepts(token_ids, row=row_id, start=start, call_shape=call_shape,
                                        state=state, return_hidden=return_hidden,
                                        logits_rows=logits_rows)):
@@ -1419,13 +1435,19 @@ class Hy4Decoder:
                 deferred = getattr(self.collectives, "deferred_checks", None)
                 if deferred is not None:
                     deferred.clear()
+                if rope_positions is None:
+                    delta = self.rope_delta_of(row_id)
+                    eff_rope_pos = (positions + delta) if delta else None
+                else:
+                    eff_rope_pos = rope_positions
                 from .lanes import use_lane
 
                 with use_lane(0, overlap=False, geometry=geometry, sync_free=True):
                     result = self._layers_and_head(
                         token_ids, rows, positions, token_rows, visible, visible_max, state=state,
                         return_hidden=return_hidden, call_shape=call_shape,
-                        logits_rows=logits_rows)
+                        logits_rows=logits_rows,
+                        rope_positions=eff_rope_pos, mm_embeds=mm_embeds)
                 flags = list(deferred) if deferred else []
                 if deferred is not None:
                     deferred.clear()
@@ -1439,7 +1461,8 @@ class Hy4Decoder:
                 try:
                     return self._forward_body(token_ids, request_rows=request_rows, state=state,
                                               return_hidden=return_hidden, call_shape=call_shape,
-                                              logits_rows=logits_rows)
+                                              logits_rows=logits_rows,
+                                              rope_positions=rope_positions, mm_embeds=mm_embeds)
                 finally:
                     self._sync_free_allowed = True
             self.sync_free_forwards = getattr(self, "sync_free_forwards", 0) + 1
@@ -1454,12 +1477,16 @@ class Hy4Decoder:
         visible_max = (int(visible.max())
                        if self.collectives.world_size > 1 and call_shape.short_context_bypass
                        and call_shape.is_decode_graph else None)
+        eff_rope_pos = (rope_positions if rope_positions is not None
+                        else self._default_rope_positions(positions, token_rows))
         return self._layers_and_head(token_ids, rows, positions, token_rows, visible, visible_max,
                                      state=state, return_hidden=return_hidden,
-                                     call_shape=call_shape, logits_rows=logits_rows)
+                                     call_shape=call_shape, logits_rows=logits_rows,
+                                     rope_positions=eff_rope_pos, mm_embeds=mm_embeds)
 
     def _layers_and_head(self, token_ids, rows, positions, token_rows, visible, visible_max, *,
-                         state, return_hidden, call_shape, logits_rows, gather=True):
+                         state, return_hidden, call_shape, logits_rows, gather=True,
+                         rope_positions=None, mm_embeds=None):
         # Vocabulary-sharded embedding (D5): masked lookup over this rank's
         # shard + all-reduce (identity at world 1).
         WATCH.begin_forward(call_shape.name, positions)   # consult17: no-op unless armed
@@ -1473,17 +1500,20 @@ class Hy4Decoder:
             return self._layers_and_head_body(
                 token_ids, rows, positions, token_rows, visible, visible_max,
                 state=state, return_hidden=return_hidden, call_shape=call_shape,
-                logits_rows=logits_rows, gather=gather)
+                logits_rows=logits_rows, gather=gather,
+                rope_positions=rope_positions, mm_embeds=mm_embeds)
         finally:
             if auto_dfly_tap:
                 self._dfly_tap = None
 
     def _layers_and_head_body(self, token_ids, rows, positions, token_rows, visible, visible_max, *,
-                              state, return_hidden, call_shape, logits_rows, gather=True):
+                              state, return_hidden, call_shape, logits_rows, gather=True,
+                              rope_positions=None, mm_embeds=None):
         with TIMER.phase("embed"):
             embeds = self.collectives.embed_lookup(
                 token_ids.reshape(-1), self.weights.embed,
                 vocabulary_range=self.weights.sharding.vocabulary_range).to(self.compute_dtype)
+            embeds = self._apply_mm_embeds(embeds, mm_embeds)
         self._publish_embeds(token_ids, embeds)
         WATCH.check("embed", -1, embeds=embeds)
         streams = StreamState.begin(embeds)
@@ -1506,7 +1536,8 @@ class Hy4Decoder:
                             norm_weight=layer.input_norm)
                 WATCH.check("ihc", index, y=y, streams=streams.streams)
                 attn_out = self._attention(layer, y, positions, token_rows, visible,
-                                           call_shape=call_shape, visible_max=visible_max)
+                                           call_shape=call_shape, visible_max=visible_max,
+                                           rope_positions=rope_positions)
                 WATCH.check("attn.fold_expand_gate", index, attn_out=attn_out)
                 mlp_packed = getattr(layer.mlp, "packed_input", None)
                 if mlp_packed is not None:
@@ -1634,7 +1665,8 @@ class Hy4Decoder:
         self.lanes = 2
         return self
 
-    def _half_steps(self, token_ids, positions, token_rows, call_shape, *, prevalidated=False):
+    def _half_steps(self, token_ids, positions, token_rows, call_shape, *, prevalidated=False,
+                    rope_positions=None, mm_embeds=None):
         """One half of an overlapped chunk: the body loop, yielding after each
         layer; returns the half's post-norm hidden. `prevalidated`: the caller
         ran `cache.begin_forward` for these exact tensors before the loop (its
@@ -1646,6 +1678,7 @@ class Hy4Decoder:
             embeds = self.collectives.embed_lookup(
                 token_ids.reshape(-1), self.weights.embed,
                 vocabulary_range=self.weights.sharding.vocabulary_range).to(self.compute_dtype)
+            embeds = self._apply_mm_embeds(embeds, mm_embeds)
         self._publish_embeds(token_ids, embeds)
         PROBE.add("embed", -1, embeds)
         streams = StreamState.begin(embeds)
@@ -1670,7 +1703,8 @@ class Hy4Decoder:
             g = geometry()
             vmax = g.get("visible_max") if g is not None else None
             attn_out = yield from self._attention_gen(layer, y, positions, token_rows, visible,
-                                                      call_shape=call_shape, visible_max=vmax)
+                                                      call_shape=call_shape, visible_max=vmax,
+                                                      rope_positions=rope_positions)
             PROBE.add("attn_out", index, attn_out)
             with TIMER.phase("comm.all_reduce.attn"):
                 attn_out = self.collectives.all_reduce(attn_out)
@@ -1754,7 +1788,7 @@ class Hy4Decoder:
         return len(graphs)
 
     def forward_overlapped(self, token_ids, *, half_shape, logits_rows="none", return_hidden=False,
-                           row=0):
+                           row=0, rope_positions=None, mm_embeds=None):
         """consult18 stage D: one prefill chunk as two halves on two lanes.
 
         Half A (the first `half_shape.tokens` positions) runs on lane 0's
@@ -1787,6 +1821,29 @@ class Hy4Decoder:
         token_rows = self._token_rows(token_ids.shape, rows)
         halves = ((token_ids[:, :half], positions[:half], token_rows[:half]),
                   (token_ids[:, half:], positions[half:], token_rows[half:]))
+        if rope_positions is not None:
+            if rope_positions.ndim == 2:
+                half_rope = (rope_positions[:, :half].contiguous(),
+                             rope_positions[:, half:].contiguous())
+            else:
+                half_rope = (rope_positions[:half].contiguous(),
+                             rope_positions[half:].contiguous())
+        else:
+            delta = self.rope_delta_of(row)
+            half_rope = ((positions[:half] + delta, positions[half:] + delta)
+                         if delta else (None, None))
+        if mm_embeds is not None:
+            img_idx, img_feat = mm_embeds
+            m0 = img_idx < half
+            m1 = ~m0
+            idx0 = img_idx[m0]
+            idx1 = img_idx[m1] - half
+            half_mm = (
+                (idx0, img_feat[m0]) if int(idx0.numel()) else None,
+                (idx1, img_feat[m1]) if int(idx1.numel()) else None,
+            )
+        else:
+            half_mm = (None, None)
         cuda = self.device.type == "cuda"
         streams = (None, None)
         if cuda:
@@ -1842,7 +1899,8 @@ class Hy4Decoder:
         prepare = getattr(getattr(self.collectives, "transport", None), "prepare_lane_audit", None)
         if prepare is not None:
             prepare()
-        steps = [self._half_steps(*halves[index], half_shape, prevalidated=True)
+        steps = [self._half_steps(*halves[index], half_shape, prevalidated=True,
+                                  rope_positions=half_rope[index], mm_embeds=half_mm[index])
                  for index in (0, 1)]
         if getattr(self, "has_dfly", False) and logits_rows != "none":
             tok_idx = 2 * half - 1 if logits_rows in ("all", "last") else int(logits_rows)
@@ -2028,7 +2086,8 @@ class Hy4Decoder:
                        if getattr(self, "has_dfly", False) else None)
                 prev_tap = self._dfly_tap
                 self._dfly_tap = tap
-                single = self._half_steps(*halves[index], half_shape, prevalidated=True)
+                single = self._half_steps(*halves[index], half_shape, prevalidated=True,
+                                          rope_positions=half_rope[index], mm_embeds=half_mm[index])
                 try:
                     while True:
                         next(single)
@@ -2147,10 +2206,11 @@ class Hy4Decoder:
         return rows.reshape(-1, 1).expand(shape[0], shape[1]).reshape(-1)
 
     def _attention(self, layer, y, positions, token_rows, visible, *, call_shape,
-                   visible_max=None):
+                   visible_max=None, rope_positions=None):
         """One layer's attention (`_attention_gen` run to completion)."""
         steps = self._attention_gen(layer, y, positions, token_rows, visible,
-                                    call_shape=call_shape, visible_max=visible_max)
+                                    call_shape=call_shape, visible_max=visible_max,
+                                    rope_positions=rope_positions)
         try:
             while True:
                 next(steps)
@@ -2158,7 +2218,7 @@ class Hy4Decoder:
             return finished.value
 
     def _attention_gen(self, layer, y, positions, token_rows, visible, *, call_shape,
-                       visible_max=None):
+                       visible_max=None, rope_positions=None):
         """One layer's attention: world 1 today's path, world > 1 the CP shape (D2/D3).
 
         A generator (consult18 D, fine-grained overlap): it yields ("kv", layer)
@@ -2216,8 +2276,9 @@ class Hy4Decoder:
         local_absorb_after_gather = (world > 1
                                      and call_shape.query_wiring == "unabsorbed-local-absorb"
                                      and not (use_short_bypass or use_short_local))
+        rope_pos = positions if rope_positions is None else rope_positions
         with TIMER.phase("attn.project"):
-            bundle = attn.project_packed(y, positions, absorb=not local_absorb_after_gather,
+            bundle = attn.project_packed(y, rope_pos, absorb=not local_absorb_after_gather,
                                          with_index_keys=attn.weights.indexer is not None)
         q_resid, q_local, latent = bundle.q_resid, bundle.q, bundle.latent
         PROBE.add("project", layer.index, q_local, latent,
@@ -2233,7 +2294,7 @@ class Hy4Decoder:
         slot_base = self.cache.slots_for(token_rows)
         if world == 1:
             with TIMER.phase("attn.index_score"):
-                selected, counts = attn.select(y, q_resid, positions, visible,
+                selected, counts = attn.select(y, q_resid, rope_pos, visible,
                                                self.cache.key_table(owner), slot_base)
             self._dfly_record_selection(layer.index, token_rows, selected, counts,
                                         base=slot_base, is_global=False)
@@ -2293,7 +2354,7 @@ class Hy4Decoder:
             owner = attn.selection.owner_id
             base = token_rows.reshape(-1).long() * S
             with TIMER.phase("attn.index_score"):
-                selected, counts = attn.select(y, q_resid, positions, visible,
+                selected, counts = attn.select(y, q_resid, rope_pos, visible,
                                                self.cache.short_key_table(owner), base)
             self._dfly_record_selection(layer.index, token_rows, selected, counts,
                                         base=base, is_global=True)
@@ -2327,7 +2388,7 @@ class Hy4Decoder:
                 )
                 with TIMER.phase("attn.index_score"):
                     scores, candidates = attn.local_candidates(
-                        y, q_resid, positions, visible, self.cache.key_table(owner), slot_base,
+                        y, q_resid, rope_pos, visible, self.cache.key_table(owner), slot_base,
                         world=world, rank=rank, sorted=True)
                 PROBE.add("candidates", layer.index, scores, candidates)
                 if use_fused_sel and scores.is_cuda:
@@ -2471,6 +2532,44 @@ class Hy4Decoder:
         """Commit a forward's tokens to the row counters (prefill/decode bookkeeping)."""
         self.append(rows, token_ids.shape[1])
 
+    @staticmethod
+    def _apply_mm_embeds(embeds, mm_embeds):
+        if mm_embeds is None:
+            return embeds
+        img_idx, img_feat = mm_embeds
+        if int(img_idx.numel()) == 0:
+            return embeds
+        out = embeds.clone()
+        out.index_copy_(0, img_idx, img_feat.to(dtype=out.dtype, device=out.device))
+        return out
+
+    def set_rope_delta(self, row, delta):
+        """Record a row's scalar M-RoPE offset (`max_pos + 1 - seq_len`) for 1-D decode steps."""
+        row, delta = int(row), int(delta)
+        if not hasattr(self, "_rope_deltas"):
+            self._rope_deltas = {}
+        if delta:
+            self._rope_deltas[row] = delta
+        else:
+            self._rope_deltas.pop(row, None)
+        dev_deltas = getattr(self, "_rope_deltas_dev", None)
+        if dev_deltas is not None and 0 <= row < int(dev_deltas.shape[0]):
+            dev_deltas[row].fill_(delta)
+
+    def rope_delta_of(self, row):
+        return int(getattr(self, "_rope_deltas", {}).get(int(row), 0))
+
+    def _default_rope_positions(self, positions, token_rows):
+        deltas = getattr(self, "_rope_deltas", None)
+        if not deltas:
+            return None
+        dev_deltas = getattr(self, "_rope_deltas_dev", None)
+        if dev_deltas is not None:
+            return positions + dev_deltas[token_rows.long()]
+        shift = torch.tensor([deltas.get(int(r), 0) for r in token_rows.tolist()],
+                             dtype=torch.long, device=positions.device)
+        return positions + shift
+
     def release(self, rows):
         """Release `rows` for reuse: a released row restarts at position 0.
 
@@ -2484,9 +2583,16 @@ class Hy4Decoder:
             self._row_lengths = {}
         if not hasattr(self, "_draft_positions"):
             self._draft_positions = {}
+        if not hasattr(self, "_rope_deltas"):
+            self._rope_deltas = {}
+        dev_deltas = getattr(self, "_rope_deltas_dev", None)
         for row in rows:
-            self._row_lengths.pop(int(row), None)
-            self._draft_positions.pop(int(row), None)
+            r = int(row)
+            self._row_lengths.pop(r, None)
+            self._draft_positions.pop(r, None)
+            self._rope_deltas.pop(r, None)
+            if dev_deltas is not None and 0 <= r < int(dev_deltas.shape[0]):
+                dev_deltas[r].fill_(0)
         if getattr(self, "dfly_state", None) is not None:
             self.dfly_state.reset_rows(rows)
 

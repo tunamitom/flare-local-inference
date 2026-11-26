@@ -140,6 +140,28 @@ class Hy4Sharding:
         """(first, last) vocabulary rows of the embedding and the head."""
         return self.shard.partition(self.config.vocabulary)
 
+    # --- vision tower sharding ---------------------------------------------
+
+    @property
+    def vision_head_range(self):
+        """(first, last) ViT attention heads owned by this rank."""
+        vc = self.config.text["vision_config"]
+        return self.shard.partition(int(vc["num_attention_heads"]))
+
+    @property
+    def vision_inter_range(self):
+        """(first, last) ViT MLP intermediate channels owned by this rank."""
+        vc = self.config.text["vision_config"]
+        return self.shard.partition(int(vc["intermediate_size"]))
+
+    @property
+    def vision_perceive_range(self):
+        """(first, last) `vit.perceive` intermediate channels owned by this rank."""
+        vc = self.config.text["vision_config"]
+        merge = int(vc.get("spatial_merge_size", 2))
+        perceive_hidden = int(vc.get("perceive_intermediate_size") or (int(vc["hidden_size"]) * merge * merge))
+        return self.shard.partition(perceive_hidden)
+
     # --- replication -------------------------------------------------------
 
     def replicated(self, name):

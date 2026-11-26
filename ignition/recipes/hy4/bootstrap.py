@@ -277,7 +277,7 @@ class PreparedHy4Rank:
 
 
 def construct_rank(snapshot, config: PreparationConfig, *, rank=0, device=None, pinned=True,
-                   mtp=None, cache_rows=None, cache_capacity=None, index_pages_per_layer=1,
+                   mtp=None, vision=False, cache_rows=None, cache_capacity=None, index_pages_per_layer=1,
                    headers_only=False, manifest=None, world_size=None, collectives=None,
                    fused_cache=False):
     """Construct one Hy4 rank end to end (the CPU-shape/dtype dry run's core).
@@ -324,8 +324,8 @@ def construct_rank(snapshot, config: PreparationConfig, *, rank=0, device=None, 
 
         manifest = inspect_indexed_checkpoint(snapshot)
     loader_device = torch.device("meta") if headers_only else device
-    loader = Hy4WeightLoader(manifest, loader_device, shard=shard, mtp=mtp, pinned=pinned,
-                             expert_scale_compression=config.expert_scale_compression)
+    loader = Hy4WeightLoader(manifest, loader_device, shard=shard, mtp=mtp, vision=vision,
+                             pinned=pinned, expert_scale_compression=config.expert_scale_compression)
     if headers_only:
         sources = headers_dry_run(loader)
     elif device.type == "cuda":
@@ -333,7 +333,8 @@ def construct_rank(snapshot, config: PreparationConfig, *, rank=0, device=None, 
     else:
         sources = cpu_dry_run(loader)
     with sources:
-        weights = build_model_state(loader, model_config, sharding, selections=selections, mtp=mtp)
+        weights = build_model_state(loader, model_config, sharding, selections=selections,
+                                    mtp=mtp, vision=vision)
     rows = config.max_active if cache_rows is None else cache_rows
     capacity = max(config.prefill_chunk_size, 128) if cache_capacity is None else cache_capacity
     persistent_draft = bool(mtp and model_config.draft_layers > 0)
@@ -345,6 +346,7 @@ def construct_rank(snapshot, config: PreparationConfig, *, rank=0, device=None, 
     report = {"rank": rank, "world_size": shard.world_size, "device": str(device),
               "weights_bytes": weights.allocated_bytes, "mtp": mtp,
               "dfly": weights.dfly is not None,
+              "vision": weights.vision is not None,
               "full_indexer_layers": model_config.full_indexer_layers,
               "shared_indexer_layers": len(model_config.shared_indexer_layers),
               "prefill_head_gather": sharding.prefill_head_gather,

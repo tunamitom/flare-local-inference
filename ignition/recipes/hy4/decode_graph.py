@@ -86,10 +86,10 @@ class DecodeGraphs:
         # properties below, bound to the rows' real extents (`cap_of(row)`),
         # never `max_cap()`.
         self._token = torch.zeros((1, 1), dtype=torch.long, device=self.device)
-        self._host = torch.zeros((3,), dtype=torch.long)
+        self._host = torch.zeros((4,), dtype=torch.long)
         if self.device.type == "cuda":
             self._host = self._host.pin_memory()
-        self._args = torch.zeros((3,), dtype=torch.long, device=self.device)
+        self._args = torch.zeros((4,), dtype=torch.long, device=self.device)
         self._tail_tokens = {}           # T -> [1, T] static token buffer
         self._tail_host = torch.zeros((1,), dtype=torch.long)
         if self.device.type == "cuda":
@@ -214,6 +214,7 @@ class DecodeGraphs:
         self._host[0] = start
         self._host[1] = local if start % self.world == self.rank else -1
         self._host[2] = local
+        self._host[3] = start + self.decoder.rope_delta_of(row)
         self._args.copy_(self._host, non_blocking=True)
 
     def _body(self, row, call_shape, width, logits_rows, regime=None):
@@ -221,6 +222,7 @@ class DecodeGraphs:
 
         d = self.decoder
         positions = self._args[0:1]
+        rope_positions = self._args[3:4]
         rows = torch.full((1,), row, dtype=torch.long, device=self.device)
         token_rows = d._token_rows((1, 1), rows)
         visible = positions + 1
@@ -236,7 +238,7 @@ class DecodeGraphs:
             logits = d._layers_and_head(
                 self._token, rows, positions, token_rows, visible, visible_max, state=None,
                 return_hidden=False, call_shape=call_shape, logits_rows=logits_rows,
-                gather=False)
+                gather=False, rope_positions=rope_positions)
         flags = list(deferred) if deferred else []
         if deferred is not None:
             deferred.clear()
@@ -428,7 +430,7 @@ class DecodeGraphs:
                 "tokens": torch.zeros((1, count), dtype=torch.long, device=self.device),
                 "hidden": torch.zeros((1, count, hidden), dtype=d.compute_dtype,
                                       device=self.device),
-                "args": torch.zeros((1 + 3 * per,), dtype=torch.long, device=self.device),
+                "args": torch.zeros((2 + 3 * per,), dtype=torch.long, device=self.device),
                 "per": per,
                 # Outputs live OUTSIDE the graph pool: graphs sharing a pool reuse
                 # each other's freed intermediates, so a graph's own outputs are
@@ -490,7 +492,7 @@ class DecodeGraphs:
         before its one host sync, so a buffer is never rewritten while its
         asynchronous H2D copy may still be pending."""
         if self._spec_ring_at >= len(self._spec_ring):
-            buf = torch.zeros((1 + 3 * self.spec_per(self.spec_max),), dtype=torch.long)
+            buf = torch.zeros((2 + 3 * self.spec_per(self.spec_max),), dtype=torch.long)
             if self.device.type == "cuda":
                 buf = buf.pin_memory()
             self._spec_ring.append(buf)
@@ -504,7 +506,7 @@ class DecodeGraphs:
         row_base = self.cache.base_of(row)
         row_end = row_base + self.cache.cap_of(row)
         base = row_base + (start + first) // self.world
-        host = self._spec_host(1 + 3 * per)
+        host = self._spec_host(2 + 3 * per)
         host[0] = start
         for j in range(per):
             i = first + self.world * j
@@ -523,6 +525,7 @@ class DecodeGraphs:
             host[1 + j] = i if owned else 0
             host[1 + per + j] = safe if (owned and inside) else -1
             host[1 + 2 * per + j] = safe if inside else row_base
+        host[1 + 3 * per] = start + self.decoder.rope_delta_of(row)
         entry["args"].copy_(host, non_blocking=True)
 
     def _spec_slots(self, entry):
@@ -537,7 +540,9 @@ class DecodeGraphs:
         d = self.decoder
         entry = self._spec_state("verify", count)
         tokens, rows = self._spec_rows(entry["tokens"], row, call_shape, count)
-        positions = entry["args"][0:1] + torch.arange(count, dtype=torch.long, device=self.device)
+        steps = torch.arange(count, dtype=torch.long, device=self.device)
+        positions = entry["args"][0:1] + steps
+        rope_positions = entry["args"][1 + 3 * entry["per"]:2 + 3 * entry["per"]] + steps
         token_rows = d._token_rows(tuple(tokens.shape), rows)
         visible = positions + 1
         kept, slot, safe = self._spec_slots(entry)
@@ -553,7 +558,8 @@ class DecodeGraphs:
             try:
                 logits, normed, _ = d._layers_and_head(
                     tokens, rows, positions, token_rows, visible, visible_max, state=None,
-                    return_hidden=True, call_shape=call_shape, logits_rows="all", gather=False)
+                    return_hidden=True, call_shape=call_shape, logits_rows="all", gather=False,
+                    rope_positions=rope_positions)
             finally:
                 d.disarm_dfly_tap()
             if sample:
@@ -582,7 +588,9 @@ class DecodeGraphs:
         entry = self._spec_state("draft", count)
         tokens, rows = self._spec_rows(entry["tokens"], row, call_shape, count)
         hidden_in = entry["hidden"]
-        positions = entry["args"][0:1] + torch.arange(count, dtype=torch.long, device=self.device)
+        steps = torch.arange(count, dtype=torch.long, device=self.device)
+        positions = entry["args"][0:1] + steps
+        rope_positions = entry["args"][1 + 3 * entry["per"]:2 + 3 * entry["per"]] + steps
         geometry, visible_max = self._geo(regime, width, row=row, count=count,
                                           skip_short=skip_short)
         visible_max = visible_max if call_shape.is_decode_graph else None
@@ -592,7 +600,8 @@ class DecodeGraphs:
         with use_lane(0, overlap=False, geometry=geometry, sync_free=True), w8_decode_scope():
             hidden, _, _ = d._draft_cp(tokens, hidden_in, positions, rows, d.cache,
                                        call_shape=call_shape, visible_max=visible_max,
-                                       static_slots=self._spec_slots(entry))
+                                       static_slots=self._spec_slots(entry),
+                                       rope_positions=rope_positions)
             if sample:
                 from .spec_sample import sample_tokens
 
@@ -679,7 +688,7 @@ class DecodeGraphs:
             entry = state[int(count)] = {
                 "bonus": torch.zeros((1,), dtype=torch.long, device=self.device),
                 "hidden": torch.zeros((1, hidden), dtype=d.compute_dtype, device=self.device),
-                "args": torch.zeros((1 + 3 * per,), dtype=torch.long, device=self.device),
+                "args": torch.zeros((2 + 3 * per,), dtype=torch.long, device=self.device),
                 "per": per,
                 "out_drafts": torch.zeros((int(count) - 1,), dtype=torch.long, device=self.device),
                 "out_flag": torch.zeros((), dtype=torch.bool, device=self.device),
@@ -708,6 +717,8 @@ class DecodeGraphs:
         entry = self._dfly_state(count)
         k = int(count) - 1
         anchor = entry["args"][0:1]
+        rope_positions = (entry["args"][1 + 3 * entry["per"]:2 + 3 * entry["per"]]
+                          + torch.arange(count, dtype=torch.long, device=self.device))
         rows_1 = torch.full((1,), int(row), dtype=torch.long, device=self.device)
         bypass_short = (regime == "bypass" and self.short_cap() > 0)
         bypass_cp = (regime == "bypass" and not bypass_short)
@@ -723,7 +734,8 @@ class DecodeGraphs:
                 inv_temp=self.spec_inv_temp() if sample else None,
                 top_k=top_k, top_p=top_p,
                 noise_q=entry["noise"] if sample else None,
-                q_out=entry["out_q"].unsqueeze(0) if sample else None)
+                q_out=entry["out_q"].unsqueeze(0) if sample else None,
+                rope_positions=rope_positions)
         entry["out_drafts"].copy_(drafts[0])
         entry["out_flag"].zero_()
         return entry["out_drafts"], entry["out_flag"]
@@ -791,9 +803,9 @@ class DecodeGraphs:
             state = self._batch = {}
         entry = state.get(size)
         if entry is None:
-            # args: tokens | positions | rows | record slot (-1 off-owner) | safe slot
+            # args: tokens | positions | rows | record slot (-1 off-owner) | safe slot | rope positions
             entry = state[size] = {
-                "args": torch.zeros((5 * size,), dtype=torch.long, device=self.device),
+                "args": torch.zeros((6 * size,), dtype=torch.long, device=self.device),
                 "kept": torch.arange(size, dtype=torch.long, device=self.device),
             }
         return entry
@@ -814,7 +826,7 @@ class DecodeGraphs:
     def _batch_host(self, n):
         """A pinned staging vector from a ring (a pending H2D is never rewritten)."""
         if self._batch_ring_at >= len(self._batch_ring):
-            buf = torch.zeros((5 * self.BATCH_BUCKETS[-1],), dtype=torch.long)
+            buf = torch.zeros((6 * self.BATCH_BUCKETS[-1],), dtype=torch.long)
             if self.device.type == "cuda":
                 buf = buf.pin_memory()
             self._batch_ring.append(buf)
@@ -823,7 +835,7 @@ class DecodeGraphs:
         return buf[:n]
 
     def _stage_batch(self, entry, size, tokens, rows, starts):
-        host = self._batch_host(5 * size)
+        host = self._batch_host(6 * size)
         for i in range(size):
             row, start = int(rows[i]), int(starts[i])
             local = self.cache.base_of(row) + start // self.world
@@ -845,6 +857,7 @@ class DecodeGraphs:
             host[3 * size + i] = (local if start % self.world == self.rank else -1) \
                 if inside else -1
             host[4 * size + i] = local if inside else self.cache.base_of(row)
+            host[5 * size + i] = start + self.decoder.rope_delta_of(row)
         entry["args"].copy_(host, non_blocking=True)
 
     def _body_batch(self, size, call_shape, rw, sample=False):
@@ -857,6 +870,7 @@ class DecodeGraphs:
         positions = args[size:2 * size]
         rows = args[2 * size:3 * size]
         slot, safe = args[3 * size:4 * size], args[4 * size:5 * size]
+        rope_positions = args[5 * size:6 * size]
         token_rows = rows                       # one token per query row
         visible = positions + 1
         d.cache.begin_forward_static(token_rows, positions, slot=slot, safe=safe,
@@ -869,7 +883,8 @@ class DecodeGraphs:
         with use_lane(0, overlap=False, geometry=geometry, sync_free=True), w8_decode_scope():
             logits = d._layers_and_head(
                 tokens, rows, positions, token_rows, visible, visible_max, state=None,
-                return_hidden=False, call_shape=call_shape, logits_rows="all", gather=False)
+                return_hidden=False, call_shape=call_shape, logits_rows="all", gather=False,
+                rope_positions=rope_positions)
             if sample:
                 # exact sampling of softmax(logits / T) per row over the vocabulary
                 # shards (Gumbel-max + the offer exchange): the same ids on every
@@ -1107,6 +1122,7 @@ class DecodeGraphs:
         st, entry = self.bspec_state(min_k=K), self._bspec_args(size, per)
         # DFly2 writes into target KV at verify positions `P .. P + K` (pad rows clamped by row_cap_dev).
         rows, _, positions, slot, safe = self._bspec_geometry("verify", size, per)
+        rope_positions = positions + d._rope_deltas_dev[rows]
         slots = size // per
         live = slots * per
         rem = size - live
@@ -1130,7 +1146,8 @@ class DecodeGraphs:
                 greedy_mask=greedy,
                 pad_rows=(rows[live:] if rem else None),
                 pad_positions=(positions[live:] if rem else None),
-                write_positions=positions)
+                write_positions=positions,
+                rope_positions=rope_positions)
         st["drafts"][:slots, :K].copy_(drafts)
         st["out_dflag"].zero_()
         return st["drafts"], st["out_dflag"]
@@ -1143,6 +1160,7 @@ class DecodeGraphs:
         d = self.decoder
         st, entry = self.bspec_state(min_k=max(1, int(per) - 1)), self._bspec_args(size, per)
         rows, _, positions, slot, safe = self._bspec_geometry("draft", size, per)
+        rope_positions = positions + d._rope_deltas_dev[rows]
         idx = torch.minimum(entry["pick"], st["n"][rows])
         tokens = st["pend_tok"][rows, idx].reshape(size, 1)
         hidden_in = st["pend_hid"][rows, idx]
@@ -1154,7 +1172,8 @@ class DecodeGraphs:
                 w8_decode_scope():
             hidden, _, _ = d._draft_cp(tokens, hidden_in, positions, rows, d.cache,
                                        call_shape=call_shape, visible_max=visible_max,
-                                       static_slots=(entry["kept"], slot, safe))
+                                       static_slots=(entry["kept"], slot, safe),
+                                       rope_positions=rope_positions)
             slots = size // per
             last = hidden[:slots * per].reshape(slots, per, -1)[:, per - 1]
             self._bspec_draft_out(last, slots, 0)
@@ -1168,6 +1187,7 @@ class DecodeGraphs:
         d = self.decoder
         st, entry = self.bspec_state(min_k=max(1, int(step) + 1)), self._bspec_args(size, 1)
         rows, _, positions, slot, safe = self._bspec_geometry("chain", size, 1, step)
+        rope_positions = positions + d._rope_deltas_dev[rows]
         tokens = st["drafts"][:size, step - 1].reshape(size, 1)
         hidden_in = st["mtp_hid"][:size].clone()
         deferred = getattr(d.collectives, "deferred_checks", None)
@@ -1178,7 +1198,8 @@ class DecodeGraphs:
                 w8_decode_scope():
             hidden, _, _ = d._draft_cp(tokens, hidden_in, positions, rows, d.cache,
                                        call_shape=call_shape, visible_max=visible_max,
-                                       static_slots=(entry["kept"], slot, safe))
+                                       static_slots=(entry["kept"], slot, safe),
+                                       rope_positions=rope_positions)
             self._bspec_draft_out(hidden.reshape(size, -1), size, step)
         st["out_dflag"].copy_(self._flag(deferred))
         return st["drafts"], st["out_dflag"]
@@ -1191,6 +1212,7 @@ class DecodeGraphs:
         K = int(per) - 1
         st, entry = self.bspec_state(min_k=max(1, K)), self._bspec_args(size, per)
         rows, pad, positions, slot, safe = self._bspec_geometry("verify", size, per)
+        rope_positions = positions + d._rope_deltas_dev[rows]
         slots = size // per
         S = int(st["drafts"].shape[0])
         pick = entry["pick"]
@@ -1211,7 +1233,8 @@ class DecodeGraphs:
             try:
                 logits, normed, _ = d._layers_and_head(
                     tokens, rows, positions, token_rows, visible, visible_max, state=None,
-                    return_hidden=True, call_shape=call_shape, logits_rows="all", gather=False)
+                    return_hidden=True, call_shape=call_shape, logits_rows="all", gather=False,
+                    rope_positions=rope_positions)
             finally:
                 d.disarm_dfly_tap()
             live = slots * per

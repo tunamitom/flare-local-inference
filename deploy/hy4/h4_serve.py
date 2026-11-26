@@ -374,6 +374,47 @@ def warm_up(ctx):
         # consult18 E2: only real requests calibrate (warm-up feeds token 1s).
         CALIBRATION.reset()
         trace(ctx.rank, f"moe calibration armed: {len(CALIBRATION.buffers)} routed layers")
+    if getattr(decoder.weights, "vision", None) is not None:
+        decoder.weights.vision.warm_up(collectives=decoder.collectives)
+        # Pre-compile every Triton kernel signature used by 3D M-RoPE chunks so
+        # `forward_overlapped`'s sync guard never hits lazy Triton JIT compilation.
+        from ignition.recipes.hy4.attention import _resolve_mrope_section
+        from ignition.recipes.hy4.fused_ops import mrope_interleaved, rms_norm as fused_rms_norm
+
+        c_txt = decoder.config.text
+        rope_dim = int(c_txt["qk_rope_head_dim"])
+        theta = float(c_txt["rope_parameters"]["rope_theta"])
+        sec = _resolve_mrope_section(rope_dim, c_txt["rope_parameters"].get("mrope_section"))
+        kv_lora = int(c_txt["kv_lora_rank"])
+        qk_dim = int(c_txt["qk_nope_head_dim"]) + rope_dim
+        idx_dim = int(c_txt["index_head_dim"])
+        p3 = torch.zeros((3, 4), dtype=torch.long, device=dev)
+        _ = mrope_interleaved(
+            torch.zeros((4, 2, qk_dim), dtype=torch.bfloat16, device=dev),
+            p3, rope_dim=rope_dim, theta=theta, mrope_section=sec,
+        )
+        kv_raw = torch.zeros((4, kv_lora + rope_dim), dtype=torch.bfloat16, device=dev)
+        latent_w = torch.empty_like(kv_raw)
+        kv_norm_w = decoder.weights.layers[0].attention.weights.kv_a_norm
+        fused_rms_norm(
+            kv_raw[:, :kv_lora], kv_norm_w, float(c_txt["rms_norm_eps"]),
+            out=latent_w[:, :kv_lora],
+        )
+        mrope_interleaved(
+            kv_raw[:, kv_lora:], p3, rope_dim=rope_dim, theta=theta,
+            mrope_section=sec, out=latent_w[:, kv_lora:],
+        )
+        _ = mrope_interleaved(
+            torch.zeros((4, idx_dim), dtype=torch.float32, device=dev),
+            p3, rope_dim=rope_dim, theta=theta, mrope_section=sec,
+        )
+        iq = torch.zeros((4, 2, idx_dim), dtype=torch.bfloat16, device=dev)
+        _ = mrope_interleaved(iq, p3, rope_dim=rope_dim, theta=theta, mrope_section=sec)
+        _ = mrope_interleaved(
+            iq, p3, rope_dim=rope_dim, theta=theta, mrope_section=sec,
+            out=torch.empty_like(iq, dtype=torch.float32),
+        )
+        del p3, kv_raw, latent_w, iq
     decoder.trace.clear()
     torch.cuda.synchronize(dev)
     return sum(widths) + 2
@@ -495,6 +536,9 @@ def parse_tool_calls(text, tools):
 MULTIMODAL_CONTENT_TYPES = frozenset({
     "image", "image_url", "input_image", "video", "video_url", "input_video",
 })
+_IMAGE_CONTENT_TYPES = frozenset({"image", "image_url", "input_image"})
+_VIDEO_CONTENT_TYPES = frozenset({"video", "video_url", "input_video"})
+MAX_HTTP_BODY_BYTES = int(os.environ.get("HY4_MAX_BODY_BYTES") or (256 << 20))
 
 
 def reject_multimodal_messages(messages):
@@ -513,6 +557,197 @@ def reject_multimodal_messages(messages):
                 if kind in MULTIMODAL_CONTENT_TYPES or "image_url" in part or "video_url" in part:
                     raise ValueError(
                         "vision/image/video inputs are not enabled on this text-only serve")
+
+
+def _extract_image_part(part):
+    """Return `(source_url_or_data_uri, detail_hint)` for an OpenAI image content part."""
+    kind = part.get("type")
+    detail = part.get("detail")
+    if kind == "image_url" or ("image_url" in part and kind in (None, "input_image", "image")):
+        spec = part.get("image_url")
+        if isinstance(spec, str):
+            url = spec
+        elif isinstance(spec, dict):
+            url = spec.get("url")
+            if spec.get("detail") is not None:
+                detail = spec.get("detail")
+        else:
+            raise ValueError("image_url must be a URL string or an object with a `url` field")
+    elif kind == "input_image":
+        spec = part.get("image_url", part.get("url"))
+        if isinstance(spec, dict):
+            url = spec.get("url")
+            if spec.get("detail") is not None:
+                detail = spec.get("detail")
+        else:
+            url = spec
+    elif kind == "image":
+        url = part.get("image", part.get("url"))
+    else:
+        raise ValueError(f"unsupported image content part type {kind!r}")
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("image content part requires a non-empty data URI or HTTP(S) URL")
+    if detail is not None and detail not in ("auto", "high", "low"):
+        raise ValueError(f"invalid image detail {detail!r}; expected 'auto', 'high', or 'low'")
+    return url.strip(), detail
+
+
+def _load_image_from_source(source, *, max_image_bytes, allow_urls, url_timeout_s):
+    """Decode a base64 data URI or fetch an HTTP(S) image into a validated PIL Image."""
+    import base64
+    import binascii
+    import io
+
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    if source.startswith("data:"):
+        header, sep, payload = source.partition(",")
+        if not sep or ";base64" not in header.lower():
+            raise ValueError("data URI image must use base64 encoding (`data:image/...;base64,...`)")
+        b64 = "".join(payload.split())
+        if (len(b64) * 3) // 4 > max_image_bytes + 4:
+            raise ValueError(f"image exceeds maximum encoded size ({max_image_bytes} bytes)")
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError(f"invalid base64 image data: {exc}") from exc
+        if len(raw) > max_image_bytes:
+            raise ValueError(f"image exceeds maximum size ({max_image_bytes} bytes)")
+    elif source.startswith("http://") or source.startswith("https://"):
+        if not allow_urls:
+            raise ValueError("remote HTTP(S) image URLs are disabled on this serve")
+        import httpx
+
+        chunks = []
+        total = 0
+        try:
+            with httpx.Client(follow_redirects=True, timeout=float(url_timeout_s)) as client:
+                with client.stream("GET", source) as resp:
+                    resp.raise_for_status()
+                    for chunk in resp.iter_bytes():
+                        total += len(chunk)
+                        if total > max_image_bytes:
+                            raise ValueError(
+                                f"remote image exceeds maximum size ({max_image_bytes} bytes)"
+                            )
+                        chunks.append(chunk)
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"failed to fetch image URL: {exc}") from exc
+        raw = b"".join(chunks)
+    else:
+        raise ValueError("image source must be a base64 data URI or an HTTP(S) URL")
+
+    if not raw:
+        raise ValueError("empty image payload")
+    try:
+        with Image.open(io.BytesIO(raw)) as opened:
+            opened.load()
+            img = ImageOps.exif_transpose(opened)
+            if img is opened:
+                img = opened.copy()
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
+        raise ValueError(f"invalid image data: {exc}") from exc
+    return img
+
+
+def extract_and_prepare_multimodal_messages(
+    messages,
+    *,
+    vision_enabled,
+    vision_cfg=None,
+    max_images=32,
+    max_pixels=4_194_304,
+    request_max_pixels=33_554_432,
+    max_image_bytes=52_428_800,
+    allow_urls=True,
+    url_timeout_s=20.0,
+):
+    """Validate/normalize OpenAI multimodal messages and resize images into uint8 tensors.
+
+    Returns `(normalized_messages, u8_images, image_grids)`. Pure-text requests
+    return `(messages, [], [])` with zero allocations.
+    """
+    if not isinstance(messages, list):
+        return messages, [], []
+
+    image_specs = []
+    has_multimodal = False
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        role = message.get("role")
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if kind in _VIDEO_CONTENT_TYPES or "video_url" in part:
+                raise ValueError("video inputs are not supported on this serve")
+            if kind in _IMAGE_CONTENT_TYPES or "image_url" in part:
+                has_multimodal = True
+                if not vision_enabled:
+                    raise ValueError("vision/image inputs are not enabled on this serve")
+                if role == "system":
+                    raise ValueError("image inputs are not allowed in system messages")
+                image_specs.append(_extract_image_part(part))
+
+    if not has_multimodal:
+        return messages, [], []
+    if len(image_specs) > max_images:
+        raise ValueError(
+            f"at most {max_images} images per request are supported, got {len(image_specs)}"
+        )
+
+    normalized = []
+    for message in messages:
+        if isinstance(message, dict) and isinstance(message.get("content"), list):
+            msg = dict(message)
+            parts = []
+            for part in message["content"]:
+                if isinstance(part, dict) and (
+                    part.get("type") in _IMAGE_CONTENT_TYPES or "image_url" in part
+                ):
+                    parts.append({"type": "image"})
+                else:
+                    parts.append(part)
+            msg["content"] = parts
+            normalized.append(msg)
+        else:
+            normalized.append(message)
+
+    pil_images = [
+        _load_image_from_source(
+            src,
+            max_image_bytes=max_image_bytes,
+            allow_urls=allow_urls,
+            url_timeout_s=url_timeout_s,
+        )
+        for src, _ in image_specs
+    ]
+    details = [detail for _, detail in image_specs]
+
+    from ignition.recipes.hy4.vision import (
+        DEFAULT_MERGE_SIZE,
+        DEFAULT_MIN_PIXELS,
+        DEFAULT_PATCH_SIZE,
+        preprocess_pil_images,
+    )
+
+    vc = vision_cfg or {}
+    u8_images, grids = preprocess_pil_images(
+        pil_images,
+        details=details,
+        patch_size=int(vc.get("patch_size", DEFAULT_PATCH_SIZE)),
+        merge_size=int(vc.get("spatial_merge_size", DEFAULT_MERGE_SIZE)),
+        min_pixels=DEFAULT_MIN_PIXELS,
+        max_pixels=int(max_pixels),
+        request_max_pixels=int(request_max_pixels),
+    )
+    return normalized, u8_images, grids
 
 
 def normalize_tool_history(messages):
@@ -695,6 +930,41 @@ def run_generate_steps(ctx, cmd, *, row=0, admit_only=False, preempt=None, spec_
     WATCH.reset()   # consult17: HY4_FINITE_WATCH=1 names the first non-finite tensor per request
     decoder.release([row])
     n = len(ids)
+    vgrids = cmd.get("vision_grids") or []
+    mrope_pos = None
+    vis_embeds = None
+    img_positions = ()
+    vis_cursor = 0
+    if vgrids:
+        if getattr(decoder.weights, "vision", None) is None:
+            raise RuntimeError("multimodal request reached a serve without a loaded vision tower")
+        if n <= 1:
+            raise ValueError("multimodal prompt must contain expanded image tokens")
+        from ignition.recipes.hy4.vision import compute_mrope_positions, unpack_u8_images
+
+        mrope_cpu, rope_delta = compute_mrope_positions(ids, vgrids, decoder.config)
+        mrope_pos = mrope_cpu.to(dev)
+        decoder.set_rope_delta(row, rope_delta)
+        t_vis = time.monotonic()
+        flat_u8 = cmd.pop("vision_u8", None)
+        if flat_u8 is None:
+            raise RuntimeError("multimodal request missing broadcast vision_u8 payload")
+        u8_list = unpack_u8_images(
+            flat_u8, vgrids, patch_size=int(decoder.weights.vision.embeddings.patch_size)
+        )
+        vis_embeds = decoder.weights.vision.encode_u8_images(
+            u8_list, vgrids, collectives=decoder.collectives
+        )
+        del u8_list, flat_u8
+        im_tok = int(decoder.config.text["image_token_id"])
+        img_positions = tuple(i for i, tok in enumerate(ids) if tok == im_tok)
+        if len(img_positions) != int(vis_embeds.shape[0]):
+            raise ValueError(
+                f"image token count {len(img_positions)} != encoded embeddings {int(vis_embeds.shape[0])}"
+            )
+        if ctx.rank == 0:
+            trace(0, f"vision encode: {len(vgrids)} image(s), {int(vis_embeds.shape[0])} tokens "
+                     f"in {time.monotonic() - t_vis:.3f} s (rope_delta={rope_delta})")
     # consult18 P4: greedy requests decode by MTP speculation (spec.py); the
     # prefill then also absorbs every prompt row into the draft KV.
     from ignition.recipes.hy4 import runtime as _rt
@@ -764,6 +1034,30 @@ def run_generate_steps(ctx, cmd, *, row=0, admit_only=False, preempt=None, spec_
             # never committed (`append(real)`) and never read (lever 6).
             chunk_ids = ids[pos:pos + real] + [ids[pos + real - 1]] * (w - real)
             t = torch.tensor([chunk_ids], dtype=torch.int64, device=dev)
+            chunk_rope = None
+            chunk_mm = None
+            if mrope_pos is not None:
+                base_mrope = mrope_pos[:, pos:pos + real]
+                if w > real:
+                    pad_mrope = mrope_pos[:, pos + real - 1:pos + real].expand(3, w - real)
+                    base_mrope = torch.cat((base_mrope, pad_mrope), dim=1)
+                vis_end = vis_cursor
+                while vis_end < len(img_positions) and img_positions[vis_end] < pos + real:
+                    vis_end += 1
+                if vis_end > vis_cursor:
+                    local_idx = [p - pos for p in img_positions[vis_cursor:vis_end]]
+                    chunk_feat = vis_embeds[vis_cursor:vis_end]
+                    if w > real and local_idx[-1] == real - 1:
+                        local_idx.extend(range(real, w))
+                        chunk_feat = torch.cat(
+                            (chunk_feat, chunk_feat[-1:].expand(w - real, -1)), dim=0
+                        )
+                    chunk_mm = (torch.tensor(local_idx, dtype=torch.long, device=dev), chunk_feat)
+                    chunk_rope = base_mrope.contiguous()
+                    vis_cursor = vis_end
+                else:
+                    # Pure-text chunk: T == H == W, so 1-D RoPE keeps fused prefill kernels active.
+                    chunk_rope = base_mrope[0].contiguous()
             logits = None
             # consult16 lever 3: only the prompt's final token feeds the
             # sampler — no head and no vocabulary gather for the other chunks,
@@ -776,7 +1070,8 @@ def run_generate_steps(ctx, cmd, *, row=0, admit_only=False, preempt=None, spec_
                 decoder.logits_root_host = True       # rank 0's host only (see decoder)
                 try:
                     logits = decoder.forward(t, request_rows=[row], call_shape=ctx.shapes[w],
-                                             logits_rows="all")
+                                             logits_rows="all",
+                                             rope_positions=chunk_rope, mm_embeds=chunk_mm)
                 finally:
                     decoder.logits_root_host = False
                 if ctx.rank == 0:
@@ -800,23 +1095,27 @@ def run_generate_steps(ctx, cmd, *, row=0, admit_only=False, preempt=None, spec_
                                    rank=ctx.rank, device_dump=False):
                         logits = decoder.forward_overlapped(
                             t, half_shape=ctx.shapes[full],
-                            logits_rows=real - 1 if last else "none", row=row)
+                            logits_rows=real - 1 if last else "none", row=row,
+                            rope_positions=chunk_rope, mm_embeds=chunk_mm)
                         torch.cuda.synchronize(dev)
                 elif need_hidden:
                     logits, post = decoder.forward_overlapped(
                         t, half_shape=ctx.shapes[full], logits_rows=real - 1 if last else "none",
-                        return_hidden=True, row=row)
+                        return_hidden=True, row=row,
+                        rope_positions=chunk_rope, mm_embeds=chunk_mm)
                 else:
                     logits = decoder.forward_overlapped(
                         t, half_shape=ctx.shapes[full], logits_rows=real - 1 if last else "none",
-                        row=row)
+                        row=row, rope_positions=chunk_rope, mm_embeds=chunk_mm)
             elif need_hidden:
                 logits, post, _ = decoder.forward(t, request_rows=[row], call_shape=ctx.shapes[w],
                                                   logits_rows=real - 1 if last else "none",
-                                                  return_hidden=True)
+                                                  return_hidden=True,
+                                                  rope_positions=chunk_rope, mm_embeds=chunk_mm)
             else:
                 logits = decoder.forward(t, request_rows=[row], call_shape=ctx.shapes[w],
-                                         logits_rows=real - 1 if last else "none")
+                                         logits_rows=real - 1 if last else "none",
+                                         rope_positions=chunk_rope, mm_embeds=chunk_mm)
             decoder.append([row], real)
             if need_absorb:
                 # prompt absorption: draft rows pos .. pos+w-1 with the target's
@@ -836,6 +1135,8 @@ def run_generate_steps(ctx, cmd, *, row=0, admit_only=False, preempt=None, spec_
                 # (the last real token's target top-k was already captured above).
                 last_hidden = post[0, real - 1].clone()
             pos += real
+            if vis_embeds is not None and vis_cursor >= len(img_positions):
+                vis_embeds = None
             if chunked and index < len(steps) - 1:
                 # c8 L17: pause between chunks; other forwards (the loop's rounds,
                 # other admissions) run meanwhile and may reset the embedding sink
@@ -1206,7 +1507,18 @@ def serve_http(ctx):
                 self._send(404, {"error": {"message": f"no route {self.path}", "type": "not_found"}})
 
         def do_POST(self):
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self._send(400, {"error": {"message": "invalid Content-Length", "type": "invalid_request_error"}})
+                return
+            if length < 0:
+                self._send(400, {"error": {"message": "negative Content-Length", "type": "invalid_request_error"}})
+                return
+            if length > MAX_HTTP_BODY_BYTES:
+                self._send(413, {"error": {"message": f"request body exceeds {MAX_HTTP_BODY_BYTES} bytes",
+                                           "type": "invalid_request_error"}})
+                return
             raw = self.rfile.read(length)
             if self.path == "/dev/exec" and os.environ.get("HY4_DEV_EXEC") == "1":
                 # consult18 P2 dev loop (HY4_DEV_EXEC=1 boots only; production
@@ -1245,17 +1557,37 @@ def serve_http(ctx):
                 if body.get("n", 1) != 1:
                     raise ValueError("h4 direct serving returns one choice")
                 tools = body.get("tools") or None
-                with ctx.tok_lock:              # one tokenizer, many request threads
-                    if "messages" in body:
-                        reject_multimodal_messages(body["messages"])
+                vision_grids = []
+                vision_u8 = None
+                if "messages" in body:
+                    norm_messages, vision_u8_list, vision_grids = extract_and_prepare_multimodal_messages(
+                        body["messages"],
+                        vision_enabled=bool(getattr(ctx, "vision_enabled", False)),
+                        vision_cfg=getattr(ctx, "vision_config", None),
+                        max_images=int(getattr(ctx, "vision_max_images", 32)),
+                        max_pixels=int(getattr(ctx, "vision_max_pixels", 4_194_304)),
+                        request_max_pixels=int(getattr(ctx, "vision_request_max_pixels", 33_554_432)),
+                        max_image_bytes=int(getattr(ctx, "vision_max_image_bytes", 52_428_800)),
+                        allow_urls=bool(getattr(ctx, "vision_allow_urls", True)),
+                        url_timeout_s=float(getattr(ctx, "vision_url_timeout_s", 20.0)),
+                    )
+                    with ctx.tok_lock:          # one tokenizer, many request threads
                         text = ctx.tok.apply_chat_template(
-                            normalize_tool_history(body["messages"]), tokenize=False,
+                            normalize_tool_history(norm_messages), tokenize=False,
                             add_generation_prompt=True, tools=tools)
-                    elif "prompt" in body:
+                        ids = ctx.tok.encode(text, add_special_tokens=False)
+                    if vision_grids:
+                        from ignition.recipes.hy4.vision import expand_image_tokens, pack_u8_images
+
+                        ids = expand_image_tokens(ids, vision_grids, ctx.model_config_raw)
+                        vision_u8 = pack_u8_images(vision_u8_list)
+                        del vision_u8_list
+                elif "prompt" in body:
+                    with ctx.tok_lock:
                         text = str(body["prompt"])
-                    else:
-                        raise ValueError("the body needs `messages` or `prompt`")
-                    ids = ctx.tok.encode(text, add_special_tokens=False)
+                        ids = ctx.tok.encode(text, add_special_tokens=False)
+                else:
+                    raise ValueError("the body needs `messages` or `prompt`")
                 # the prompt leaves a think block open (the template's thinking mode)
                 think_open = text.endswith(THINK_OPEN)
                 if not ids:
@@ -1292,6 +1624,9 @@ def serve_http(ctx):
                 self._send(400, {"error": {"message": str(error), "type": "invalid_request_error"}})
                 return
             item = {"tokens": ids, "max_new": limit, "params": params, "ev": threading.Event()}
+            if vision_grids:
+                item["vision_grids"] = vision_grids
+                item["vision_u8"] = vision_u8
             if stream:
                 item["stream_q"] = queue.Queue()
             self._enqueue(item)
@@ -1632,6 +1967,7 @@ class BatchLoop:
                 self._start(item, 0)
                 return ({"kind": "solo", "release": release, "tokens": item["tokens"],
                          "max_new": item["max_new"], "params": item["params"],
+                         "vision_grids": item.get("vision_grids") or [],
                          "extents": extents, "abort": abort}, [item])
             first = item
         free = [r for r in range(self.rows) if r not in self.active and r not in self.prefilling]
@@ -1687,9 +2023,11 @@ class BatchLoop:
         inflight = set(self.inflight["rows"]) if self.inflight is not None else set()
         plan = {"kind": "batch", "release": release, "abort": abort, "prefill": prefill,
                 "extents": extents,
-                "admit_long": [(row, item["tokens"], item["max_new"], item["params"])
+                "admit_long": [(row, item["tokens"], item["max_new"], item["params"],
+                                item.get("vision_grids") or [])
                                for item, row in longs],
-                "admit": [(row, item["tokens"], item["max_new"], item["params"])
+                "admit": [(row, item["tokens"], item["max_new"], item["params"],
+                           item.get("vision_grids") or [])
                           for item, row in shorts],
                 # an active row's next input: the in-flight step's device output
                 # (None) or its last sampled token (not in the in-flight step)
@@ -1877,7 +2215,7 @@ class BatchLoop:
                 self.ctx.decoder.release([row])
                 self.bs_rows.pop(row, None)
 
-    def _prefill_tick(self, plan, items):
+    def _prefill_tick(self, plan, items, *, long_u8=None):
         """Every rank (c8 L17): start the plan's long admissions as paused prefills,
         drop aborted ones, and (when the plan says so) run one chunk of the first
         one — draining any in-flight step first (a chunk is an eager collective)."""
@@ -1890,8 +2228,12 @@ class BatchLoop:
                 self.bs_rows.pop(row, None)
         longs = plan.get("admit_long", [])
         long_items = items[len(plan["admit"]):] if rank == 0 else [None] * len(longs)
-        for (row, tokens, max_new, params), item in zip(longs, long_items):
+        u8_list = long_u8 if long_u8 is not None else [None] * len(longs)
+        for (row, tokens, max_new, params, vgrids), item, vu8 in zip(longs, long_items, u8_list):
             cmd = {"op": "generate", "tokens": tokens, "max_new": max_new, "params": params}
+            if vgrids:
+                cmd["vision_grids"] = vgrids
+                cmd["vision_u8"] = vu8
             self.prefilling[row] = {
                 "gen": run_generate_steps(ctx, cmd, row=row, admit_only=True, spec_absorb=True,
                                           chunked=True),
@@ -1963,6 +2305,23 @@ class BatchLoop:
     def _preempt(self):
         return not self.ctx.q.empty()
 
+    def _bcast_vision_u8(self, grids, flat_u8):
+        """Broadcast one request's packed uint8 image tensor from rank 0 without pickling."""
+        if not grids:
+            return None
+        import torch
+
+        patch_size = int(self.ctx.decoder.weights.vision.embeddings.patch_size)
+        nbytes = sum(3 * int(t) * int(h) * patch_size * int(w) * patch_size for t, h, w in grids)
+        if self.rank == 0:
+            buf = flat_u8.contiguous()
+            if int(buf.numel()) != nbytes:
+                raise ValueError(f"vision_u8 length {int(buf.numel())} != expected {nbytes}")
+        else:
+            buf = torch.empty((nbytes,), dtype=torch.uint8)
+        self.ctx.dist.broadcast(buf, src=0)
+        return buf
+
     # ---- every rank ----------------------------------------------------
     def iterate(self):
         ctx, rank, live = self.ctx, self.rank, self.liveness
@@ -1998,10 +2357,29 @@ class BatchLoop:
             elif plan["kind"] == "exec":
                 self._exec(plan, items)
             elif plan["kind"] == "solo":
-                self._solo(plan, items)
+                solo_u8 = self._bcast_vision_u8(
+                    plan.get("vision_grids") or [],
+                    items[0].pop("vision_u8", None) if rank == 0 else None,
+                )
+                self._solo(plan, items, vision_u8=solo_u8)
             else:
-                self._prefill_tick(plan, items)
-                self._batch(plan, items[:len(plan["admit"])] if rank == 0 else items)
+                n_short = len(plan["admit"])
+                admit_u8 = [
+                    self._bcast_vision_u8(
+                        entry[4],
+                        items[i].pop("vision_u8", None) if rank == 0 else None,
+                    )
+                    for i, entry in enumerate(plan["admit"])
+                ]
+                long_u8 = [
+                    self._bcast_vision_u8(
+                        entry[4],
+                        items[n_short + i].pop("vision_u8", None) if rank == 0 else None,
+                    )
+                    for i, entry in enumerate(plan.get("admit_long", []))
+                ]
+                self._prefill_tick(plan, items, long_u8=long_u8)
+                self._batch(plan, items[:n_short] if rank == 0 else items, admit_u8=admit_u8)
         except Exception as exc:  # noqa: BLE001
             if rank == 0:
                 error = f"{type(exc).__name__}: {exc}"
@@ -2071,12 +2449,15 @@ class BatchLoop:
         ctx.cancel = item["cancel"] if item is not None else None
         ctx.stream_sent = 0
 
-    def _solo(self, plan, items):
+    def _solo(self, plan, items, *, vision_u8=None):
         ctx, rank = self.ctx, self.rank
         item = items[0] if rank == 0 else None
         self._bind(item)
         cmd = {"op": "generate", "tokens": plan["tokens"], "max_new": plan["max_new"],
                "params": plan["params"]}
+        if plan.get("vision_grids"):
+            cmd["vision_grids"] = plan["vision_grids"]
+            cmd["vision_u8"] = vision_u8
         spec = getattr(ctx, "spec", None)
         if spec is not None:
             spec.yield_state = None
@@ -2095,14 +2476,14 @@ class BatchLoop:
                 item["nll"] = getattr(ctx, "last_nll", None)
         self._bind(None)
 
-    def _batch(self, plan, items):
+    def _batch(self, plan, items, *, admit_u8=None):
         """C: admissions; D: enqueue this step (carried rows read the in-flight step's
         device outputs); E: consume the in-flight step (rank 0 streams / stops; a
         flagged step rolls both back and reruns exactly); F: a host-sampled step
         finishes now, a device-sampled one stays in flight (lookahead)."""
         ctx, rank = self.ctx, self.rank
         if self._bspec_ok(plan):
-            return self._bspec_batch(plan, items)
+            return self._bspec_batch(plan, items, admit_u8=admit_u8)
         prev = self.inflight
         if prev is not None and prev.get("bspec"):
             # a speculative round in flight: consume it now (a plain step is never
@@ -2123,10 +2504,14 @@ class BatchLoop:
         if prev is not None and plan["admit"]:
             self._drain()
         admitted = []
-        for index, (row, tokens, max_new, params) in enumerate(plan["admit"]):
+        u8_list = admit_u8 if admit_u8 is not None else [None] * len(plan["admit"])
+        for index, (row, tokens, max_new, params, vgrids) in enumerate(plan["admit"]):
             item = items[index] if rank == 0 else None
             self._bind(item)
             cmd = {"op": "generate", "tokens": tokens, "max_new": max_new, "params": params}
+            if vgrids:
+                cmd["vision_grids"] = vgrids
+                cmd["vision_u8"] = u8_list[index]
             out, finish = run_generate(ctx, cmd, row=row, admit_only=True)
             if finish is None:
                 admitted.append((row, int(out[-1]), params))   # every rank: the broadcast token
@@ -2174,7 +2559,7 @@ class BatchLoop:
             return False
         params = [(t, u) for t, u in plan["carry_params"]]
         params += [(float(p.get("temperature", 0.9) or 0.0), _unfiltered(p))
-                   for (_, _, _, p) in plan["admit"]]
+                   for (_, _, _, p, *_) in plan["admit"]]
         # c8 L5d: greedy rows (T = 0) speculate too (exact argmax acceptance in-graph)
         if not params or not all(t >= 0.0 and u for t, u in params):
             return False
@@ -2222,7 +2607,7 @@ class BatchLoop:
                 return K
         return 1
 
-    def _bspec_batch(self, plan, items):
+    def _bspec_batch(self, plan, items, *, admit_u8=None):
         """Every rank: one batched speculative round. Steady state (c8 L5b, `bs_la`):
         the same rows as the in-flight round and no admission — round k+1 is
         enqueued from the device round state, THEN round k is consumed (the host
@@ -2256,10 +2641,14 @@ class BatchLoop:
         entering = [(row, tok, prev_rows.index(row) if tok is None else -1)
                     for row, tok in plan["carry"] if row not in self.bs_rows]
         admitted = []
-        for index, (row, tokens, max_new, params) in enumerate(plan["admit"]):
+        u8_list = admit_u8 if admit_u8 is not None else [None] * len(plan["admit"])
+        for index, (row, tokens, max_new, params, vgrids) in enumerate(plan["admit"]):
             item = items[index] if rank == 0 else None
             self._bind(item)
             cmd = {"op": "generate", "tokens": tokens, "max_new": max_new, "params": params}
+            if vgrids:
+                cmd["vision_grids"] = vgrids
+                cmd["vision_u8"] = u8_list[index]
             out, finish = run_generate(ctx, cmd, row=row, admit_only=True, spec_absorb=True)
             if finish is None:
                 admitted.append((row, int(out[-1]), getattr(ctx, "admit_hidden", None),
@@ -2898,6 +3287,25 @@ def main():
         reduce = _text_cfg["hidden_size"]                                            # 6144
         expanded = _text_cfg["v_head_dim"] if args.partial_wire == "expanded" else None   # 256
         _has_dfly = int(_cfg.get("dfly_num_hidden_layers") or _text_cfg.get("dfly_num_hidden_layers") or 0) > 0
+        _has_vision = isinstance(_cfg.get("vision_config"), dict)
+        _vision_env = os.environ.get("HY4_VISION")
+        VISION = (_has_vision if _vision_env is None else _vision_env == "1")
+        if VISION and not _has_vision:
+            raise ValueError("HY4_VISION=1 requested on a checkpoint with no vision_config")
+        ctx.vision_enabled = bool(VISION)
+        ctx.vision_config = dict(_cfg["vision_config"]) if _has_vision else None
+        ctx.model_config_raw = _cfg
+        ctx.vision_max_images = int(os.environ.get("HY4_VISION_MAX_IMAGES") or 32)
+        ctx.vision_max_pixels = int(os.environ.get("HY4_VISION_MAX_PIXELS") or 4_194_304)
+        ctx.vision_request_max_pixels = int(
+            os.environ.get("HY4_VISION_REQUEST_MAX_PIXELS") or 33_554_432
+        )
+        ctx.vision_max_image_bytes = int(os.environ.get("HY4_VISION_MAX_IMAGE_BYTES") or (50 << 20))
+        ctx.vision_allow_urls = os.environ.get("HY4_VISION_ALLOW_URLS", "1") != "0"
+        ctx.vision_url_timeout_s = float(os.environ.get("HY4_VISION_URL_TIMEOUT_S") or 20.0)
+        trace(rank, f"vision: {'enabled' if VISION else 'disabled'} "
+                    f"(max_images={ctx.vision_max_images}, max_pixels={ctx.vision_max_pixels}, "
+                    f"request_max_pixels={ctx.vision_request_max_pixels})")
         trace(rank, f"transport construction (gather widths {unabsorbed}/{absorbed}, "
                     f"values {values}, reduce {reduce})")
         score_offer = None
@@ -3002,7 +3410,8 @@ def main():
             """One construction + operator wiring + the boot's full plan book."""
             t0 = time.monotonic()
             built = construct_rank(args.snapshot, settings, rank=rank, device=device, pinned=True,
-                                   mtp=MTP, cache_rows=cache_rows, cache_capacity=cache_capacity,
+                                   mtp=MTP, vision=VISION,
+                                   cache_rows=cache_rows, cache_capacity=cache_capacity,
                                    world_size=world, collectives=collectives, fused_cache=True)
             load_s = round(time.monotonic() - t0, 1)
             trace(rank, f"constructed ({load_s} s, {built.memory_report['weights_bytes']} B weights, "
@@ -3301,7 +3710,7 @@ def main():
                 "service": "h4", "snapshot": args.snapshot,
                 "world": world,
                 "topology": "TP8+CP8 on switches B+D (8 cards; 0000:11:00.0 is NOT in the serve)",
-                "mtp": MTP, "max_concurrency": args.max_concurrency,
+                "mtp": MTP, "vision": bool(VISION), "max_concurrency": args.max_concurrency,
                 "served_names": list(ctx.served_names), "port": args.port,
                 "max_context": args.max_context,
                 "cache": {"rows": args.rows, "capacity_global_per_row": capacity,
