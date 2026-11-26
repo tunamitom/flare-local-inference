@@ -685,11 +685,13 @@ def wire_routed_layers(fused_layers, *, device, capacity, session):
         decode_tokens = (decode_caps if len(decode_caps) > 1
                          else (decode_caps[0] if decode_caps else 0))
         if decode_caps and small_scratch is None:
-            # consult18 P2 (numerics class): decode-capacity MoE ops compiled
-            # with the b12x small-M split-K schedule, one shared workspace;
-            # runtime switch moe_decode_op selects them.
+            # Decode-capacity MoE ops compiled with the b12x small-M split-K
+            # schedule over one shared workspace; runtime switch moe_decode_op
+            # selects them. When HY4_MOE_DECODE_ENV is unset, use one CTA/SM
+            # for capacities <= 4 (avoids small-batch barrier overhead) and two
+            # 3-stage CTAs/SM for capacities >= 6 (L2-cold win for M >= 6).
             spec = (_os.environ.get("HY4_MOE_DECODE_ENV")
-                    or "B12X_W4A16_SMALL_M_SPLITK=1,B12X_W4A16_SMALL_M_OCCUPANCY=1")
+                    or "B12X_W4A16_SMALL_M_SPLITK=1,B12X_W4A16_SMALL_M_OCCUPANCY=auto")
             env = dict(item.split("=", 1) for item in spec.split(",") if item)
             alt_spec = _os.environ.get("HY4_MOE_DECODE_ENV_ALT")
             alt = (dict(item.split("=", 1) for item in alt_spec.split(",") if item)
@@ -733,29 +735,42 @@ def wire_decode_ops(routed, *, tokens, env, alt_env=None, arena=None):
 
     from .runtime import SWITCHES
 
+    def _apply_decode_env(cfg, *, cap):
+        for key, value in cfg.items():
+            if key == "B12X_W4A16_SMALL_M_OCCUPANCY" and value == "auto":
+                _os.environ[key] = "2" if int(cap) >= 6 else "1"
+            else:
+                _os.environ[key] = value
+
     saved = {key: _os.environ.get(key) for key in (*env, *(alt_env or {}))}
-    _os.environ.update(env)
     capacities = sorted({int(t) for t in (tokens if isinstance(tokens, (tuple, list)) else (tokens,))},
                         reverse=True)
     tokens = capacities[-1]            # the smallest: the one-row decode op
     try:
-        ops = [fused.plan_decode_op(tokens=cap, workspace=arena) for cap in capacities for fused in routed]
+        ops = []
+        for cap in capacities:
+            _apply_decode_env(env, cap=cap)
+            for fused in routed:
+                ops.append(fused.plan_decode_op(tokens=cap, workspace=arena))
         if alt_env is not None:
             for key in env:
                 _os.environ.pop(key, None)
-            _os.environ.update(alt_env)
             for fused in routed:
                 main_op, main_ops = fused.decode_op, dict(fused.decode_ops)
                 # the control arm at EVERY decode capacity (the batched decode
                 # steps' buckets too), selected by row count like the main ops
-                fused.decode_ops_alt = {cap: fused.plan_decode_op(tokens=cap, workspace=arena) for cap in capacities}
+                alt_map = {}
+                for cap in capacities:
+                    _apply_decode_env(alt_env, cap=cap)
+                    alt_map[cap] = fused.plan_decode_op(tokens=cap, workspace=arena)
+                fused.decode_ops_alt = alt_map
                 fused.decode_op_alt = fused.decode_ops_alt[tokens]
                 fused.decode_ops = main_ops
                 fused.decode_op = main_op
                 ops += list(fused.decode_ops_alt.values())
             for key in alt_env:
                 _os.environ.pop(key, None)
-            _os.environ.update(env)
+        _apply_decode_env(env, cap=tokens)
         nbytes = max(op.workspace_nbytes for op in ops)
         # P3 (CSF): b12x picks inline or expanded scale decoding per plan
         # (inline at >= 16 tokens and low expert occupancy). An inline plan
@@ -783,12 +798,12 @@ def wire_decode_ops(routed, *, tokens, env, alt_env=None, arena=None):
                 if alt_env is not None:
                     for key in env:
                         _os.environ.pop(key, None)
-                    _os.environ.update(alt_env)
+                    _apply_decode_env(alt_env, cap=1)
                     SWITCHES["moe_decode_op"] = "alt"
                     fused.forward(x, ids, w)
                     for key in alt_env:
                         _os.environ.pop(key, None)
-                    _os.environ.update(env)
+                    _apply_decode_env(env, cap=1)
         finally:
             SWITCHES["moe_decode_op"] = before
         torch.cuda.synchronize(device)

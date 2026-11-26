@@ -241,3 +241,33 @@ def test_raw_scale_wiring_keeps_its_order(boundary):
     assert sorted(event[1] for event in events[seal + 1:]) == [1] * 3 + [4] * 3 + [16] * 3
     assert boundary.released == []
     assert scratch.arena.frozen and scratch.arena.nbytes > 0
+
+
+def test_decode_ops_auto_occupancy_switches_at_six_rows(boundary, monkeypatch):
+    """Default HY4_MOE_DECODE_ENV resolves B12X_W4A16_SMALL_M_OCCUPANCY=auto to
+    1 CTA/SM for capacities <= 4 and 2 CTAs/SM for capacities >= 6, while an
+    explicit HY4_MOE_DECODE_ENV override pins all capacities."""
+    import os
+    import ignition.components.moe as components_moe
+
+    seen = {}
+    orig_plan = components_moe.fused_moe.plan_execution
+
+    def capture_plan(*, capacity, experts, **kwargs):
+        seen[int(capacity.max_tokens)] = os.environ.get("B12X_W4A16_SMALL_M_OCCUPANCY")
+        return orig_plan(capacity=capacity, experts=experts, **kwargs)
+
+    monkeypatch.setattr(components_moe.fused_moe, "plan_execution", capture_plan)
+    monkeypatch.delenv("HY4_MOE_DECODE_ENV", raising=False)
+    monkeypatch.delenv("B12X_W4A16_SMALL_M_OCCUPANCY", raising=False)
+    _wire(_layers(csf=True, count=1))
+    assert seen[1] == "1"
+    assert seen[4] == "1"
+    assert seen[16] == "2"
+    assert "B12X_W4A16_SMALL_M_OCCUPANCY" not in os.environ
+
+    seen.clear()
+    monkeypatch.setenv("HY4_MOE_DECODE_ENV",
+                       "B12X_W4A16_SMALL_M_SPLITK=1,B12X_W4A16_SMALL_M_OCCUPANCY=1")
+    _wire(_layers(csf=True, count=1))
+    assert seen[1] == "1" and seen[4] == "1" and seen[16] == "1"
