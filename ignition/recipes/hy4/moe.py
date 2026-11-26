@@ -969,6 +969,11 @@ class MoEBlock:
                     # Under decode overlap_shared, launch the entire shared expert
                     # (gate_up + SwiGLU + down_proj) on the auxiliary stream before
                     # the FP32 router GEMM so gate_up overlaps router + routed MoE.
+                    from .attention import diet
+                    from .fused_ops import router_gemv_bf16_f32
+
+                    if x.is_cuda and diet("diet_glue"):
+                        route_ids = torch.int32
                     if overlap:
                         side, joined = _shared_overlap_handles(self.device)
                         main = torch.cuda.current_stream()
@@ -979,9 +984,13 @@ class MoEBlock:
                                 x, gate_up[:, :g1 - g0], gate_up[:, g1 - g0:])
                         joined.record(side)
                         shared_gate = shared_up = None
-                        logits = x.float() @ self._router_f32_t(packed)
+                        logits = router_gemv_bf16_f32(x, packed.packed[r0:r1])
+                        if logits is None:
+                            logits = x.float() @ self._router_f32_t(packed)
                     else:
-                        logits = x.float() @ self._router_f32_t(packed)
+                        logits = router_gemv_bf16_f32(x, packed.packed[r0:r1])
+                        if logits is None:
+                            logits = x.float() @ self._router_f32_t(packed)
                         gate_up = x @ packed.packed[g0:u1].T
                         shared_gate, shared_up = gate_up[:, :g1 - g0], gate_up[:, g1 - g0:]
                 else:

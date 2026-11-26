@@ -34,6 +34,7 @@ streams, `HYV4Model.forward`), so speculative capacity multiplies rows, not
 their width.
 """
 
+import os
 from dataclasses import dataclass, field
 
 import torch
@@ -68,14 +69,36 @@ def _l2_prefetch_handles(device):
     return handles
 
 
-def _l2_prefetch_fork(tensor, rows, *, programs=128):
-    if not (isinstance(tensor, torch.Tensor) and tensor.is_cuda and 1 <= int(rows) <= 32):
+_L2_PREFETCH_DEFAULT_CTAS = int(os.environ.get("HY4_L2_PREFETCH_CTAS") or 96)
+
+
+def _l2_prefetch_fork(tensor, rows, *, programs=None):
+    if not (1 <= int(rows) <= 32):
         return None
     from .lanes import overlapped
     from .runtime import SWITCHES
     from .w8 import _DECODE_SCOPE
 
     if overlapped() or not (_DECODE_SCOPE.get() and SWITCHES.get("l2_prefetch") == "on"):
+        return None
+    if programs is None:
+        programs = _L2_PREFETCH_DEFAULT_CTAS
+    if isinstance(tensor, (tuple, list)):
+        tensors = [t for t in tensor if isinstance(t, torch.Tensor) and t.is_cuda]
+        if not tensors:
+            return None
+        from .fused_ops import prefetch_weights_l2_multi
+
+        dev = tensors[0].device
+        stream, start_ev, _done_ev, sums = _l2_prefetch_handles(dev)
+        main = torch.cuda.current_stream(dev)
+        start_ev.record(main)
+        stream.wait_event(start_ev)
+        with torch.cuda.stream(stream):
+            prefetch_weights_l2_multi(tensors, sums, programs=programs)
+        _L2_PREFETCH_DIRTY[(dev.type, dev.index)] = True
+        return dev
+    if not (isinstance(tensor, torch.Tensor) and tensor.is_cuda):
         return None
     from .fused_ops import prefetch_weight_l2
 
@@ -1076,7 +1099,7 @@ class Hy4Decoder:
                                    call_shape=call_shape)
             return attn.gate_and_project(attended.output, x)
         if use_short:
-            _l2_prefetch_fork(attn.weights.o_proj, x.shape[0], programs=128)
+            _l2_prefetch_fork(attn.weights.o_proj, x.shape[0])
             attended = attn.attend(q_local, self.cache.short_latents(kv_layer), selected, counts,
                                    fold_sink=True, expand=False, call_shape=call_shape)
             fused = attn.expand_gate_project(attended.output, x)
@@ -1086,7 +1109,7 @@ class Hy4Decoder:
         q_all = self.collectives.all_gather_heads(q_local)
         partial = attn.attend(q_all, self.cache.latents(kv_layer), selected, counts,
                               fold_sink=False, expand=False, call_shape=call_shape)
-        _l2_prefetch_fork(attn.weights.o_proj, x.shape[0], programs=128)
+        _l2_prefetch_fork(attn.weights.o_proj, x.shape[0])
         out, lse = self.collectives.lse_reduce(
             partial.output, partial.lse, partials_sink_folded=partial.provenance.sink_folded)
         from .runtime import SWITCHES as _DFSW
@@ -1181,14 +1204,15 @@ class Hy4Decoder:
                     pad_entries=pad_entries, write_positions=write_pos)
                 dfly_mlp_w = getattr(layer.mlp, "weights", None)
                 if dfly_mlp_w is not None and getattr(dfly_mlp_w, "gate_up_proj", None) is not None:
-                    _l2_prefetch_fork(dfly_mlp_w.gate_up_proj, total_q, programs=128)
+                    _l2_prefetch_fork(dfly_mlp_w.gate_up_proj, total_q)
                 h = h + self.collectives.all_reduce(attn_out)
                 x = rms_norm(h, layer.post_attention_norm, eps)
                 mlp_out = layer.mlp.forward(x)
                 if idx + 1 < n_dfly:
-                    packed_next = dfly.layers[idx + 1].attention.weights.packed_input
+                    next_aw = dfly.layers[idx + 1].attention.weights
+                    packed_next = next_aw.packed_input
                     if packed_next is not None:
-                        _l2_prefetch_fork(packed_next.packed, total_q, programs=128)
+                        _l2_prefetch_fork((packed_next.packed, next_aw.q_b_proj), total_q)
                 h = h + self.collectives.all_reduce(mlp_out)
         finally:
             _l2_prefetch_join(self.device)
@@ -1486,19 +1510,25 @@ class Hy4Decoder:
                 WATCH.check("attn.fold_expand_gate", index, attn_out=attn_out)
                 mlp_packed = getattr(layer.mlp, "packed_input", None)
                 if mlp_packed is not None:
-                    r_f32 = getattr(layer.mlp, "_router_f32_cache", None)
-                    if r_f32 is not None:
-                        _l2_prefetch_fork(r_f32.T, y.shape[0], programs=128)
+                    r0, r1 = mlp_packed.slices["router"]
                     g0, _ = mlp_packed.slices["shared_gate"]
                     _, u1 = mlp_packed.slices["shared_up"]
-                    _l2_prefetch_fork(mlp_packed.packed[g0:u1], y.shape[0], programs=128)
                     sh_w = getattr(layer.mlp, "shared", None)
-                    if sh_w is not None:
-                        _l2_prefetch_fork(sh_w.down_proj, y.shape[0], programs=128)
+                    sh_dn = sh_w.down_proj if sh_w is not None else None
+                    if int(y.shape[0]) <= 24 and r1 == g0:
+                        # router_gemv_bf16_f32 reads packed[r0:r1] directly, so
+                        # router + shared gate_up are one contiguous 9 MiB slice.
+                        _l2_prefetch_fork((mlp_packed.packed[r0:u1], sh_dn), y.shape[0])
+                    else:
+                        r_f32 = getattr(layer.mlp, "_router_f32_cache", None)
+                        _l2_prefetch_fork(
+                            (r_f32.T if r_f32 is not None else None,
+                             mlp_packed.packed[g0:u1], sh_dn),
+                            y.shape[0])
                 else:
                     dense_w = getattr(layer.mlp, "weights", None)
                     if dense_w is not None and getattr(dense_w, "gate_up_proj", None) is not None:
-                        _l2_prefetch_fork(dense_w.gate_up_proj, y.shape[0], programs=128)
+                        _l2_prefetch_fork(dense_w.gate_up_proj, y.shape[0])
                 with TIMER.phase("comm.all_reduce.attn"):
                     attn_out = self.collectives.all_reduce(attn_out)  # D4 (o_proj shard)
                 WATCH.check("comm.all_reduce.attn", index, attn_out=attn_out)
@@ -1515,9 +1545,10 @@ class Hy4Decoder:
                 mlp_out = layer.mlp.forward(y, overlap_shared=call_shape.overlap_shared_expert)
                 WATCH.check("moe", index, mlp_out=mlp_out)
                 if index + 1 < n_layers:
-                    packed_next = layers[index + 1].attention.weights.packed_input
+                    next_aw = layers[index + 1].attention.weights
+                    packed_next = next_aw.packed_input
                     if packed_next is not None:
-                        _l2_prefetch_fork(packed_next.packed, y.shape[0], programs=128)
+                        _l2_prefetch_fork((packed_next.packed, next_aw.q_b_proj), y.shape[0])
                 with TIMER.phase("comm.all_reduce.mlp"):
                     mlp_out = self.collectives.all_reduce(mlp_out)
                 WATCH.check("comm.all_reduce.mlp", index, mlp_out=mlp_out)
@@ -2243,7 +2274,7 @@ class Hy4Decoder:
                         lanes_memo[cur_lane] = (visible, token_rows, sel, cnt)
             self._dfly_record_selection(layer.index, token_rows, sel, cnt,
                                         base=token_rows.reshape(-1).long() * S, is_global=True)
-            _l2_prefetch_fork(attn.weights.o_proj, y.shape[0], programs=128)
+            _l2_prefetch_fork(attn.weights.o_proj, y.shape[0])
             with TIMER.phase("attn.sparse_mla"):
                 attended = attn.attend(q_local, self.cache.short_latents(layer.index), sel,
                                        cnt, fold_sink=True, expand=False, call_shape=call_shape)
@@ -2266,7 +2297,7 @@ class Hy4Decoder:
                                                self.cache.short_key_table(owner), base)
             self._dfly_record_selection(layer.index, token_rows, selected, counts,
                                         base=base, is_global=True)
-            _l2_prefetch_fork(attn.weights.o_proj, y.shape[0], programs=128)
+            _l2_prefetch_fork(attn.weights.o_proj, y.shape[0])
             with TIMER.phase("attn.sparse_mla"):
                 attended = attn.attend(q_local, self.cache.short_latents(layer.index), selected,
                                        counts, fold_sink=True, expand=False, call_shape=call_shape)
@@ -2286,17 +2317,21 @@ class Hy4Decoder:
             if attn.selection.kind == "full":
                 self.trace.append(("selection_exchange",
                                    schedule.placement("selection_exchange", family)))
-                with TIMER.phase("attn.index_score"):
-                    scores, candidates = attn.local_candidates(
-                        y, q_resid, positions, visible, self.cache.key_table(owner), slot_base,
-                        world=world, rank=rank)
-                PROBE.add("candidates", layer.index, scores, candidates)
                 from .lanes import sync_free
                 from .runtime import SWITCHES
 
-                if (scores.is_cuda and sync_free() and SWITCHES.get("sel_fused") == "on"
-                        and hasattr(self.collectives, "merge_topk_handback")
-                        and self.collectives.fused_handback_ok()):
+                use_fused_sel = (
+                    y.is_cuda and sync_free() and SWITCHES.get("sel_fused") == "on"
+                    and hasattr(self.collectives, "merge_topk_handback")
+                    and self.collectives.fused_handback_ok()
+                )
+                use_unsorted_topk = bool(use_fused_sel and SWITCHES.get("fast_topk") == "on")
+                with TIMER.phase("attn.index_score"):
+                    scores, candidates = attn.local_candidates(
+                        y, q_resid, positions, visible, self.cache.key_table(owner), slot_base,
+                        world=world, rank=rank, sorted=not use_unsorted_topk)
+                PROBE.add("candidates", layer.index, scores, candidates)
+                if use_fused_sel and scores.is_cuda:
                     # consult18 P2: exchange + selection + the position->slot map
                     # + hand-back in one launch (fused_ops.scores_only_select);
                     # writes the full layer's selection buffers directly.
@@ -2312,7 +2347,8 @@ class Hy4Decoder:
                             # idle rows at extent 0 under dynamic extents never
                             # zero active rows' selections and captured graphs
                             # track extent updates in place.
-                            local_capacity=self.cache.caps_for(token_rows))
+                            local_capacity=self.cache.caps_for(token_rows),
+                            sorted_candidates=not use_unsorted_topk)
                     yield ("comm", "scores")
                     merged = None
                 else:
@@ -2397,7 +2433,7 @@ class Hy4Decoder:
             # carries v_head_dim values per head instead of the latent width.
             with TIMER.phase("attn.expand_wire"):
                 values = attn.expand_partials(values)
-        _l2_prefetch_fork(attn.weights.o_proj, y.shape[0], programs=128)
+        _l2_prefetch_fork(attn.weights.o_proj, y.shape[0])
         with TIMER.phase("comm.lse_reduce"):
             out, lse = self.collectives.lse_reduce(
                 values, partial.lse, partials_sink_folded=partial.provenance.sink_folded)
@@ -2410,6 +2446,8 @@ class Hy4Decoder:
                 fused = attn.expand_gate_project(out, y, lse=lse)
                 if fused is not None:
                     return fused
+            if expanded and _SW.get("sink_expand_fuse") == "on" and out.is_cuda and y.dtype == torch.bfloat16:
+                return attn.gate_and_project(out.to(y.dtype), y, lse=lse)
             out, lse = attn.fold_sink(out, lse)   # the ONE sink fold, after the merge
             if not expanded:
                 fused = attn.expand_gate_project(out, y)   # round 15 (switch expand_gate)

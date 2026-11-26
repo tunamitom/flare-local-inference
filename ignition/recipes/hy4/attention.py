@@ -448,9 +448,14 @@ class Hy4LayerAttention:
         """`[R, H, I] x [H, I, O] -> [H, R, O]` contiguous without overlapping
         batch strides (cuBLAS 13.1.0..13.6.1 SM120 strided-batched TMA OOB read
         defect on interleaved `transpose(0, 1)` inputs/outputs when `R > 1`)."""
-        x_hri = x_rhi.transpose(0, 1)
-        if x_hri.is_cuda and int(x_hri.shape[1]) > 1:
-            x_hri = x_hri.contiguous()
+        if x_rhi.is_cuda and int(x_rhi.shape[0]) >= 64 and x_rhi.dtype == torch.bfloat16:
+            from .fused_ops import transpose_rhd_to_hrd
+
+            x_hri = transpose_rhd_to_hrd(x_rhi)
+        else:
+            x_hri = x_rhi.transpose(0, 1)
+            if x_hri.is_cuda and int(x_hri.shape[1]) > 1:
+                x_hri = x_hri.contiguous()
         return torch.bmm(x_hri, w_hio)
 
     def _absorb_into(self, q_unroped, positions):
@@ -804,11 +809,20 @@ class Hy4LayerAttention:
             raise ValueError("full layer lacks indexer weights")
         scores = self.index_scores(x, q_resid, positions, visible, key_table, slot_base)
         topk = min(self.config.text["index_topk"], scores.shape[-1])
-        indices = scores.topk(topk, dim=-1).indices.to(torch.int32)
+        if (scores.is_cuda and scores.dtype == torch.float32 and scores.shape[-1] > topk
+                and topk == 2048 and SWITCHES_get("fast_topk") == "on"):
+            from b12x.attention.dsa_indexer.tiled_topk import run_row_topk
+
+            lengths = visible.to(torch.int32).clamp_max(int(scores.shape[-1])).contiguous()
+            _, indices = run_row_topk(
+                row_logits=scores.contiguous(), lengths=lengths, topk=topk, write_values=False)
+        else:
+            indices = scores.topk(topk, dim=-1).indices.to(torch.int32)
         cell.write_selection(indices, visible, slot_base)
         return cell.buffers(rows=x.shape[0])
 
-    def local_candidates(self, x, q_resid, positions, visible, key_table, slot_base, *, world, rank):
+    def local_candidates(self, x, q_resid, positions, visible, key_table, slot_base, *,
+                         world, rank, sorted=True):
         """This rank's local top-k candidates over its OWN key table (D3).
 
         Returns `(candidate_scores [rows, topk] FP32, candidate_positions
@@ -819,7 +833,8 @@ class Hy4LayerAttention:
         2), so the candidate merge compares global positions across ranks; a
         candidate whose score was masked to `-inf` is offered as `-1` and
         drops in the hand-back (never a not-yet-visible record).
-        """
+        When `sorted=False` and `fast_topk` is on, uses `b12x` `run_row_topk`
+        for 4-5x faster exact top-2048 extraction over `width > topk`."""
         if self.weights.indexer is None:
             raise ValueError("full layer lacks indexer weights")
         topk = self.config.text["index_topk"]
@@ -844,13 +859,28 @@ class Hy4LayerAttention:
             parts = [self.local_candidates(
                 x[start:start + block], q_resid[start:start + block],
                 positions[start:start + block], visible[start:start + block], key_table,
-                slot_base[start:start + block], world=world, rank=rank)
+                slot_base[start:start + block], world=world, rank=rank, sorted=sorted)
                 for start in range(0, count, block)]
             return (torch.cat([values for values, _ in parts]),
                     torch.cat([picked for _, picked in parts]))
         scores = self.index_scores(x, q_resid, positions, visible, key_table, slot_base,
                                   world=world, rank=rank)
         rows, width = scores.shape
+        if (not sorted and scores.is_cuda and scores.dtype == torch.float32
+                and width > topk and topk == 2048 and trim and diet("diet2")
+                and SWITCHES_get("fast_topk") == "on"):
+            from b12x.attention.dsa_indexer.tiled_topk import run_row_topk
+            from .fused_ops import candidate_pick
+
+            def _owned_of():
+                return torch.div((visible.long() - rank).clamp_min(0) + world - 1, world,
+                                 rounding_mode="floor")
+
+            owned_t = forward_memo(visible, ("owned", world, rank), _owned_of)
+            lengths = owned_t.to(torch.int32).clamp_max(width).contiguous()
+            values, indices = run_row_topk(
+                row_logits=scores.contiguous(), lengths=lengths, topk=topk)
+            return values, candidate_pick(values, indices, world=world, rank=rank)
         if width < topk:
             scores = torch.cat((scores, scores.new_full((rows, topk - width), float("-inf"))), dim=-1)
         def columns_of():
@@ -1278,14 +1308,15 @@ class Hy4LayerAttention:
                 o_proj = self.weights.w8_o_proj
         return flat @ o_proj.T
 
-    def gate_and_project(self, attn_output, x):
+    def gate_and_project(self, attn_output, x, *, lse=None):
         """Elementwise per-head gate (`gated_mla`, `gating_type=elementwise`) then `o_proj`.
 
         The gate projection comes from the packed same-input GEMM when this
         call's `project_packed` stashed it (same `x` storage); otherwise it is
         computed here as always. The two-argument contract is load-bearing (a
         gate-after-o_proj mutant replaces this method), so the packed result
-        travels out of band.
+        travels out of band. When `lse` is provided with `self.weights.sink`,
+        fuses `PreparedSinkFold`'s exact FP64->BF16 scaling into `sigmoid_gate`.
         """
         from .lanes import lane
 
@@ -1304,8 +1335,11 @@ class Hy4LayerAttention:
             # round 15: sigmoid, the gate product and the flatten in one launch
             from .fused_ops import sigmoid_gate
 
-            flat = sigmoid_gate(attn_output, gate_raw)
+            sink = self.weights.sink if lse is not None else None
+            flat = sigmoid_gate(attn_output, gate_raw, lse=lse, sink=sink)
         else:
+            if lse is not None and self.weights.sink is not None:
+                attn_output, _ = self.fold_sink(attn_output, lse)
             gate = torch.sigmoid(gate_raw)
             gated = attn_output * gate.view(attn_output.shape[0], self.heads, self.v_head)
             flat = gated.reshape(gated.shape[0], -1).contiguous()

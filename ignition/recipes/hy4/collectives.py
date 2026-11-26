@@ -1246,11 +1246,11 @@ class CeExchange:
         return out, out_lse_rows
 
     def _lse_relay_bf16_fused(self, partials, lses):
-        """Exact BF16 LSE relay with in-switch and final pair merges fused into
-        two Triton kernels (`lse_switch_merge_bf16` + `lse_final_merge_bf16`).
-        Zero quantization, zero local staging copies, bit-identical to the
-        unfused BF16 relay."""
-        from .fused_ops import lse_final_merge_bf16, lse_switch_merge_bf16
+        """Exact BF16 LSE relay with split-merge overlap (`lse_switch_merge_one_bf16`
+        + `lse_final_merge_bf16`). Computes partner `out4` first so the cross-island
+        PCIe copy starts immediately while own `mine` merges on the main stream.
+        Zero quantization, bit-identical to the unfused BF16 relay."""
+        from .fused_ops import lse_final_merge_bf16, lse_switch_merge_one_bf16
 
         rows, heads, width = (int(v) for v in partials.shape)
         head_major = partials.permute(1, 0, 2)
@@ -1279,17 +1279,14 @@ class CeExchange:
         half0 = self._memory[first0:first0 + self.world * self.lse_slot].view(torch.int8)
         half1 = self._memory[first1:first1 + self.world * self.lse_slot].view(torch.int8)
         self._await_all("lse", self.local)
-        mine = torch.empty((hpr, rows, width), dtype=torch.float32, device=self.device)
-        mine_lse = torch.empty((hpr, rows), dtype=torch.float32, device=self.device)
+        switch_ranks = tuple(sorted((me, *self.local)))
         out4 = torch.empty((hpr, rows, width), dtype=torch.bfloat16, device=self.device)
         out4_lse = torch.empty((hpr, rows), dtype=torch.float32, device=self.device)
-        lse_switch_merge_bf16(head_major, lse_major, half0, half1,
-                              rows=rows, hpr=hpr, width=width,
-                              lse_part=self.lse_part, slot_stride=self.lse_slot,
-                              switch_ranks=tuple(sorted((me, *self.local))),
-                              me=me, partner=partner,
-                              mine=mine, mine_lse=mine_lse,
-                              out4=out4, out4_lse=out4_lse)
+        lse_switch_merge_one_bf16(head_major, lse_major, half1,
+                                  rows=rows, hpr=hpr, width=width,
+                                  lse_part=self.lse_part, slot_stride=self.lse_slot,
+                                  switch_ranks=switch_ranks, me=me, target=partner,
+                                  out=out4, out_lse=out4_lse, out_bf16=True)
         main = torch.cuda.current_stream()
         merged = self._event("lse-merged")
         merged.record(main)
@@ -1299,6 +1296,13 @@ class CeExchange:
                          ((base, out4.data_ptr(), part_bytes),
                           (base + self.lse_part, out4_lse.data_ptr(), lse_bytes)),
                          (me,), "lse", ("lse2", partner))
+        mine = torch.empty((hpr, rows, width), dtype=torch.float32, device=self.device)
+        mine_lse = torch.empty((hpr, rows), dtype=torch.float32, device=self.device)
+        lse_switch_merge_one_bf16(head_major, lse_major, half0,
+                                  rows=rows, hpr=hpr, width=width,
+                                  lse_part=self.lse_part, slot_stride=self.lse_slot,
+                                  switch_ranks=switch_ranks, me=me, target=me,
+                                  out=mine, out_lse=mine_lse, out_bf16=False)
         self._await("lse", partner)
         out = torch.empty((rows, hpr, width), dtype=partials.dtype, device=self.device)
         out_lse_rows = torch.empty((rows, hpr), dtype=torch.float32, device=self.device)
@@ -1919,7 +1923,7 @@ class PcieDcpTransport:
     def prepare_gather(self, session, rows, width, *, name=None):
         """Prepare the head all-gather plan for `rows` at query width `width`."""
         from b12x.comm.pcie import _dcp_preparation as preparation
-        from b12x.preparation import CollectiveRequirement
+        from b12x.preparation import CollectiveRequirement, PreparedCall
 
         key = ("all_gather_heads", int(rows), int(width), "")
         if key in self._plans:
@@ -1931,15 +1935,34 @@ class PcieDcpTransport:
         out = torch.empty((rows, self._total_heads(), width),
                           dtype=torch.bfloat16, device=self.device)
         call = dict(local_input=inp, out=out)
+        # RO=1 DCP8 tuned transports (0-ULP bit-exact vs barrier):
+        # selected_ring(512) beats barrier for M >= 12 (-0.47 ms @ M=16,
+        # -1.39 ms @ M=32, -3.82 ms @ M=64); pix_last(256, 8) wins at M <= 2.
+        use_selected = False
+        row_bytes = self._total_heads_local() * int(width) * 2
+        if self.world_size == 8 and row_bytes % 16 == 0 and int(rows) <= 64:
+            if int(rows) >= 12:
+                call.update(gather_transport="selected_ring", submode="barrier",
+                            threads=512, block_limit=8, active_blocks=8)
+                use_selected = True
+            elif int(rows) <= 2:
+                call.update(gather_transport="selected_recursive_pix_last", submode="barrier",
+                            threads=256, block_limit=8, active_blocks=8)
+                use_selected = True
         query = preparation.query_from_runtime(
             runtime, surface="DcpAllToAll.all_gather_heads", call=call)
         plan = preparation.plan(query, runtime=runtime)
         label = name or f"gather-{rows}-{width}"
+        pcall = (
+            (lambda state: PreparedCall(run=lambda: state.run(local_input=inp, out=out), output=out))
+            if use_selected else
+            (lambda state: preparation.prepare_call(state, **call))
+        )
         session.prepare(
             (plan.request(
                 name=label,
                 collective=CollectiveRequirement(key=label, ranks=tuple(range(self.world_size))),
-                prepare_call=lambda state: preparation.prepare_call(state, **call),
+                prepare_call=pcall,
             ),),
             coordinator=lambda progress: progress.ready_collectives[0].key
             if progress.ready_collectives else None,
@@ -1957,7 +1980,7 @@ class PcieDcpTransport:
     def prepare_score_gather(self, session, rows):
         """Prepare the offer gather for `rows` (consult17: scores off the host)."""
         from b12x.comm.pcie import _dcp_preparation as preparation
-        from b12x.preparation import CollectiveRequirement
+        from b12x.preparation import CollectiveRequirement, PreparedCall
 
         if self.score_offer is None:
             raise RuntimeError("no score-gather pool (construct with score_offer)")
@@ -1970,15 +1993,26 @@ class PcieDcpTransport:
         out = torch.empty((rows, self.world_size, words), dtype=torch.bfloat16,
                           device=self.device)
         call = dict(local_input=inp, out=out)
+        use_selected = False
+        if self.world_size == 8 and (words * 2) % 16 == 0 and int(rows) <= 64:
+            blks = 8 if int(rows) <= 4 else 16
+            call.update(gather_transport="selected_recursive_pix_last", submode="barrier",
+                        threads=256, block_limit=blks, active_blocks=blks)
+            use_selected = True
         query = preparation.query_from_runtime(
             runtime, surface="DcpAllToAll.all_gather_heads", call=call)
         plan = preparation.plan(query, runtime=runtime)
         label = f"scores-{rows}-{words}"
+        pcall = (
+            (lambda state: PreparedCall(run=lambda: state.run(local_input=inp, out=out), output=out))
+            if use_selected else
+            (lambda state: preparation.prepare_call(state, **call))
+        )
         session.prepare(
             (plan.request(
                 name=label,
                 collective=CollectiveRequirement(key=label, ranks=tuple(range(self.world_size))),
-                prepare_call=lambda state: preparation.prepare_call(state, **call),
+                prepare_call=pcall,
             ),),
             coordinator=lambda progress: progress.ready_collectives[0].key
             if progress.ready_collectives else None,
@@ -2004,6 +2038,16 @@ class PcieDcpTransport:
                           dtype=torch.bfloat16, device=self.device)
         call = dict(partial_output=partial, partial_lse=lse, out=out,
                     lse_base=lse_base, partials_sink_folded=False)
+        # RO=1 DCP8 tuned LSE launch geometry (0-ULP bit-exact):
+        # 128x8 wins at tiny M <= 4 / M == 8; 256x32..64 saves -0.36 to -0.94 ms at M >= 32.
+        if self.world_size == 8 and int(width) == 512:
+            r_int = int(rows)
+            if r_int <= 4 or r_int == 8:
+                call.update(threads=128, block_limit=8)
+            elif r_int in (10, 12, 16, 48):
+                call.update(threads=256, block_limit=32)
+            elif r_int >= 32:
+                call.update(threads=256, block_limit=64)
         query = preparation.query_from_runtime(
             runtime, surface="DcpAllToAll.lse_reduce_scatter", call=call)
         plan = preparation.plan(query, runtime=runtime)
@@ -2968,23 +3012,26 @@ class PcieDcpCollectives:
         return self.exchange_mode == "scores-only" and not self.audit
 
     def merge_topk_handback(self, candidate_scores, candidate_positions, *, topk, selected, counts,
-                            base, local_capacity):
+                            base, local_capacity, sorted_candidates=True):
         """consult18 P2 (sync-free): the scores-only offer exchange, then ONE
         launch doing the selection, the decoder's position->slot map and the
         selection hand-back into `selected` / `counts` (this rank's compacted
         local slots); its deferred flag joins `deferred_checks`."""
-        from .fused_ops import scores_only_select
+        from .fused_ops import extract_top_offers, scores_only_select
 
         width = int(candidate_scores.shape[1])
         offer = width if not self.local_offer else min(int(self.local_offer), width)
         plan = self._plan("selection_exchange", None)
-        offers = self.transport.exchange_scores(candidate_scores[:, :offer].contiguous(), plan=plan)
+        my_offer = (candidate_scores[:, :offer].contiguous() if sorted_candidates
+                    else extract_top_offers(candidate_scores, offer))
+        offers = self.transport.exchange_scores(my_offer, plan=plan)
         lcap = (local_capacity.reshape(-1).to(torch.int64).contiguous()
                 if isinstance(local_capacity, torch.Tensor) else int(local_capacity))
         _, _, flag = scores_only_select(
             offers, candidate_scores, candidate_positions, topk=topk, world=self.world_size,
             rank=self.rank, handback=(selected, counts, base.reshape(-1).to(torch.int64).contiguous(),
-                                      lcap))
+                                      lcap),
+            sorted_candidates=sorted_candidates)
         self.deferred_checks.append(flag)
 
     def merge_topk(self, candidate_scores, candidate_positions, *, topk):
