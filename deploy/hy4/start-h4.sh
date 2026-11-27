@@ -26,14 +26,14 @@ set -euo pipefail
 NAME="${NAME:-h4}"
 PORT="${LLM_PORT:-8001}"
 TP=8
-IMAGE="${IMAGE:-local/flare:rt-h4-cp8-perf-cand18}"   # pinned 2026-11-27: cand18 (cand17 + A4-x2 terms=2 prefill + block-32 INT8 CE wire + partner-first LSE merge + DMA i8 AG-only + fixed A4/decode_op wiring + unsliced fast_topk + boot warm-up)
-IMAGE_SHA="${IMAGE_SHA:-sha256:bd936bb36f8563f0c37158bb1c9f6a7d58be90b0c0b64fd8f90ac0b79717c266}"   # <- cand18 image ID pin (the tag moves; this is the pin)
+IMAGE="${IMAGE:-local/flare:rt-h4-cp8-perf-cand19}"
+IMAGE_SHA="${IMAGE_SHA:-sha256:534e7142cc86582f29c1a8edb88129ef9480c7e5607d03c0418edb09ecb3f9b5}"
 PKG_LINK="${PKG_DIR:-/opt/models/Hy4-official-nvfp4-w4a16-gptq-q4}"   # pinned 2026-11-20: official Q4 GPTQ (hs_d20_mix, hash 378f1e59)
 SERVED_NAME="${SERVED_NAME:-smart}"
 MAX_CONCURRENCY="${MAX_CONCURRENCY:-1}"
 STATE_HOST="${STATE_HOST:-/opt/h4/state}"
 BOOTLOG_DIR="${BOOTLOG_DIR:-/opt/h4/bootlogs}"
-PREFIX_CACHE_HOST="${PREFIX_CACHE_HOST:-/opt/models/.h4-prefix-cache}"   # model NVMe, never the OS drive
+PREFIX_CACHE_HOST="${PREFIX_CACHE_HOST:-/core/h4-prefix-cache}"
 HEALTHCHECK_SRC="/opt/h4/healthcheck-src.sh"
 SECCOMP_PROFILE="${SECCOMP_PROFILE:-/opt/mimo-pro/flare-bd/seccomp-io-uring.json}"
 TORCHRUN_PORT="${TORCHRUN_PORT:-29855}"
@@ -71,6 +71,23 @@ if [ -r "$pkg_pci/current_link_speed" ] && [ -r "$pkg_pci/max_link_speed" ]; the
   fi
 else
   echo "FATAL: cannot read the /opt/models drive link speed" >&2; exit 1
+fi
+
+# Prefix-cache NVMe link guard (mirrors /opt/models guard, floor Gen4 16.0 GT/s).
+pc_src="$(findmnt -T "$PREFIX_CACHE_HOST" -no SOURCE 2>/dev/null || findmnt -no SOURCE /core 2>/dev/null || true)"
+pc_disk="$(lsblk -no PKNAME "$pc_src" 2>/dev/null | head -1 | tr -d ' ')"
+[ -n "$pc_disk" ] || pc_disk="$(basename "$pc_src")"
+pc_ctrl="$(sed -E 's/^(nvme[0-9]+)n[0-9]+(p[0-9]+)?$/\1/' <<<"$pc_disk")"
+pc_pci="$(readlink -f "/sys/class/nvme/$pc_ctrl/device" 2>/dev/null || true)"
+if [ -r "$pc_pci/current_link_speed" ] && [ -r "$pc_pci/max_link_speed" ]; then
+  pc_cur="$(awk '{print $1}' "$pc_pci/current_link_speed")"; pc_max="$(awk '{print $1}' "$pc_pci/max_link_speed")"
+  if awk -v c="$pc_cur" 'BEGIN{exit !(c+0 < 16.0)}'; then
+    echo "FATAL: prefix-cache drive ($pc_src) link ${pc_cur} GT/s below Gen4 16.0 GT/s floor (max ${pc_max})" >&2; exit 1
+  elif awk -v c="$pc_cur" -v m="$pc_max" 'BEGIN{exit !(c+0 < m+0)}'; then
+    echo "WARN: prefix-cache drive ($pc_src) link ${pc_cur} GT/s below drive max ${pc_max} GT/s (continuing at >= Gen4)" >&2
+  fi
+else
+  echo "FATAL: cannot read prefix-cache drive link speed for $PREFIX_CACHE_HOST ($pc_src)" >&2; exit 1
 fi
 
 # ── GPU selection: switch port + PCI bus, fail-closed (8 cards, B+D) ────────
@@ -179,7 +196,16 @@ A4_ARGS=()
 [ -n "${A4_SIDECAR_DIR:-}" ] && A4_ARGS+=(-v "$A4_SIDECAR_DIR":/a4-sidecars:ro)
 # With calibrated A4 prefill active, omit expandable_segments (A4 quant temporaries
 # over-reserve VA under expandable_segments); keep it for pure A16 unless overridden.
-ALLOC_CONF_VAL="${PYTORCH_CUDA_ALLOC_CONF-$([ -n "${HY4_MOE_A4:-}" ] && echo "" || echo "expandable_segments:True")}"
+ALLOC_CONF_VAL="${PYTORCH_CUDA_ALLOC_CONF-$([ -n "${HY4_MOE_A4:-}" ] && echo "max_split_size_mb:128,garbage_collection_threshold:0.95" || echo "expandable_segments:True")}"
+PC_MODE="${HY4_PREFIX_CACHE:-on}"
+PC_RAM_GB="${HY4_PREFIX_CACHE_RAM_GB:-200}"
+PC_DISK_GB="${HY4_PREFIX_CACHE_DISK_GB:-200}"
+PC_DIR="${HY4_PREFIX_CACHE_DIR:-/prefix-cache}"
+PC_BLOCK_TOKENS="${HY4_PREFIX_CACHE_BLOCK_TOKENS:-1024}"
+PC_CLI_ARGS=(--prefix-cache "$PC_MODE")
+if [ "$PC_MODE" = "on" ]; then
+  PC_CLI_ARGS+=(--prefix-cache-ram-gb "$PC_RAM_GB" --prefix-cache-disk-gb "$PC_DISK_GB" --prefix-cache-dir "$PC_DIR" --prefix-cache-block-tokens "$PC_BLOCK_TOKENS")
+fi
 ALLOC_CONF_ARGS=()
 [ -n "$ALLOC_CONF_VAL" ] && ALLOC_CONF_ARGS+=(-e "PYTORCH_CUDA_ALLOC_CONF=$ALLOC_CONF_VAL")
 
@@ -258,12 +284,12 @@ docker run -d --name "$NAME" --network host --init --cap-add SYS_PTRACE \
   -e HY4_AB_MLP_GRAPHS="${HY4_AB_MLP_GRAPHS:-}" \
   -e HY4_DECODE_AUTOTUNE="${HY4_DECODE_AUTOTUNE:-0}" \
   -e HY4_MOE_DECODE_OP="${HY4_MOE_DECODE_OP:-1,4,8,16,32}" \
-  -e HY4_BATCH_EXTRA="${HY4_BATCH_EXTRA:-6,12,24,32}" \
+  -e HY4_BATCH_EXTRA="${HY4_BATCH_EXTRA:-6,12,16}" \
   -e HY4_BSPEC_MULTI_CAP="${HY4_BSPEC_MULTI_CAP:-16}" \
   -e HY4_BSPEC_MULTI_KMAX="${HY4_BSPEC_MULTI_KMAX:-3}" \
   -e HY4_SOLO_BSPEC="${HY4_SOLO_BSPEC:-1}" \
   -e HY4_PREFILL_EVERY="${HY4_PREFILL_EVERY:-8}" \
-  -e HY4_GRAPH_KEEP="${HY4_GRAPH_KEEP:-384}" \
+  -e HY4_GRAPH_KEEP="${HY4_GRAPH_KEEP:-256}" \
   -e HY4_SHORT_KV="${HY4_SHORT_KV:-on}" \
   -e HY4_SHORT_KV_POSITIONS="${HY4_SHORT_KV_POSITIONS:-8192}" \
   -e HY4_RMS_ROWS="${HY4_RMS_ROWS:-on}" \
@@ -305,6 +331,11 @@ docker run -d --name "$NAME" --network host --init --cap-add SYS_PTRACE \
   -e B12X_PCIE_DMA_FP8="${B12X_PCIE_DMA_FP8:-}" \
   -e B12X_PCIE_DMA_SINGLE_CTA_WAITS="${B12X_PCIE_DMA_SINGLE_CTA_WAITS:-1}" \
   -e HY4_OVERLAP_ADMISSION_UNSAFE="${HY4_OVERLAP_ADMISSION_UNSAFE:-}" \
+  -e HY4_PREFIX_CACHE="$PC_MODE" \
+  -e HY4_PREFIX_CACHE_RAM_GB="$PC_RAM_GB" \
+  -e HY4_PREFIX_CACHE_DISK_GB="$PC_DISK_GB" \
+  -e HY4_PREFIX_CACHE_DIR="$PC_DIR" \
+  -e HY4_PREFIX_CACHE_BLOCK_TOKENS="$PC_BLOCK_TOKENS" \
   "${SPOOL_ARGS[@]}" \
   "${A4_ARGS[@]}" \
   -v "$PKG_DIR":/model:ro \
@@ -330,9 +361,9 @@ docker run -d --name "$NAME" --network host --init --cap-add SYS_PTRACE \
     /opt/h4/h4_serve.py \
       --snapshot /model \
       --host 0.0.0.0 --port "$PORT" --served-model-name "$SERVED_NAME" \
-      --max-concurrency "$MAX_CONCURRENCY" --rows "${H4_ROWS:-16}" --batch-rows "${H4_BATCH_ROWS:-16}" \
+      --max-concurrency "$MAX_CONCURRENCY" --rows "${H4_ROWS:-8}" --batch-rows "${H4_BATCH_ROWS:-8}" \
       --max-context "${H4_MAX_CONTEXT:-1048576}" \
-      --headroom "${H4_HEADROOM:-4200000000}" \
+      --headroom "${H4_HEADROOM:-4800000000}" \
       --all-reduce-arm "${H4_AR_ARMS:-1-12:rsag@256x32,13-64:rsag@512x64,65-192:twoshot,193-:dma}" \
       --all-reduce-kernel-rows "${H4_AR_KERNEL_ROWS:-192}" \
       --lse-transport ce-relay --gather-transport ce-relay \
@@ -341,6 +372,7 @@ docker run -d --name "$NAME" --network host --init --cap-add SYS_PTRACE \
       --partial-wire expanded \
       --overlap 1 --profile-phases 0 --chunk "${H4_CHUNK:-2048}" --dma-replay "${H4_DMA_REPLAY:-1}" \
       ${HY4_CSF:+--expert-scale-compression "$HY4_CSF"} \
+      "${PC_CLI_ARGS[@]}" \
       --profile-steps 64
 # Keep the container log (lost with the container otherwise). Background only
 # the follower: backgrounding the whole list forks a subshell that keeps the
