@@ -31,6 +31,7 @@ The boot prints two `Allocate cache` lines:
 Both, plus the per-rank facts, land in the boot report.
 """
 import argparse
+from collections import OrderedDict
 import json
 import math
 import os
@@ -41,6 +42,11 @@ import threading
 import time
 import traceback
 from datetime import timedelta
+
+# Set by the SIGTERM signal handler so rank 0 broadcasts plan=None on the next
+# BatchLoop iteration and all 8 ranks drain the prefix cache outside the signal
+# handler without taking locks or entering Gloo collectives from signal context.
+_SHUTDOWN_REQUESTED = False
 
 # consult16 lever 6: the prefill chunk cap is a boot flag (--chunk). Every
 # pool, plan and scratch scales with it (the DCP pools and the all-reduce pool
@@ -167,6 +173,8 @@ def prompt_plan(n, widths, *, pad=True, room=None, forward_cost_rows=128):
         waste = tail[-1][0] - tail[-1][1]
         if room is None or waste <= room:
             return plan + list(tail)
+    if n == 1:
+        return [(1, 1)]
     return [(w, w) for w in chunk_widths(n, widths)]
 
 
@@ -180,7 +188,7 @@ def prompt_plan(n, widths, *, pad=True, room=None, forward_cost_rows=128):
 # no collective, host copy, or allocation is added and the cold path is
 # unchanged.
 
-_PC_EMPTY_SAVE = {"blocks": 0, "block_start": 0, "ram_slots": [],
+_PC_EMPTY_SAVE = {"blocks": 0, "row_blocks": [], "ram_slots": [],
                   "disk_spill": [], "spill_disk_slots": [], "block_keys": [],
                   "evict_ops": []}
 
@@ -267,33 +275,19 @@ def _pc_bcast_vision_u8(ctx, grids, flat_u8, keep):
     return buf
 
 
-def _pc_drain_evicts(cache, plan):
-    """Release eviction decisions carried by a plan with no new blocks.
-
-    ``save_rank`` returns before draining ``evict_ops`` when ``blocks == 0``,
-    but rank 0 has already marked those victims ``spilling`` and pinned their
-    RAM slots. Enqueue them here so the writer callbacks clear both.
-    """
-    if int(plan.get("blocks", 0)) <= 0 and plan.get("evict_ops"):
-        drain = getattr(cache, "_enqueue_evicts", None)
-        if drain is not None:
-            drain(plan)
-
-
 def _pc_save_committed(ctx, decoder, row, block_keys, skip_blocks, state=None):
     """Plan a save on rank 0 and execute it on every rank, unconditionally.
 
     A SavePlan from ``plan_save_rank0`` pins RAM slots and marks entries
-    ``spilling=True``; only ``save_rank`` and the write-behind callbacks it
-    enqueues release them. This is the sole place the serve layer calls
-    ``plan_save_rank0``, and it always follows it with ``save_rank`` on all 8
-    ranks in a ``finally`` — including empty plans, NLL probes, single-token
-    prompts, errors and cancelled generators. The Gloo broadcast carries only
-    ints, lists and hex strings.
+    ``spilling=True``; ``save_rank`` drains ``evict_ops`` (even when
+    ``blocks == 0``) and releases all in-flight pins. This is the sole place
+    the serve layer calls ``plan_save_rank0``, and it always follows it with
+    ``save_rank`` on all 8 ranks — including empty plans, NLL probes,
+    single-token prompts, errors and cancelled generators. The Gloo broadcast
+    carries only ints, lists and hex strings.
     """
     cache = ctx.prefix_cache
     empty = dict(_PC_EMPTY_SAVE)
-    empty["block_start"] = int(skip_blocks)
     produced = dict(empty)
     if ctx.rank == 0:
         try:
@@ -318,7 +312,6 @@ def _pc_save_committed(ctx, decoder, row, block_keys, skip_blocks, state=None):
     try:
         cache.save_rank(decoder, row, plan)
     finally:
-        _pc_drain_evicts(cache, plan)
         if state is not None:
             state["pending"] = None
             state["saved"] = True
@@ -342,10 +335,7 @@ def _pc_finalize_save(ctx, state):
     plan = state.get("pending")
     if plan is not None:
         state["pending"] = None
-        try:
-            cache.save_rank(decoder, row, plan)
-        finally:
-            _pc_drain_evicts(cache, plan)
+        cache.save_rank(decoder, row, plan)
         return
     if state.get("saved", False) or not getattr(cache, "enabled", False):
         return
@@ -355,10 +345,7 @@ def _pc_finalize_save(ctx, state):
             empty = cache.plan_save_rank0([], 0)
         except Exception as exc:
             trace(0, f"prefix cache: finalize plan failed: {exc}")
-    try:
-        cache.save_rank(decoder, row, empty)
-    finally:
-        _pc_drain_evicts(cache, empty)
+    cache.save_rank(decoder, row, empty)
 
 
 class Sampler:
@@ -1284,11 +1271,30 @@ def _run_generate_steps_body(ctx, cmd, pc_state, *, row=0, admit_only=False, pre
     n = len(ids)
     vgrids = cmd.get("vision_grids") or []
 
+    # Determine speculative decoding and draft-absorption requirements BEFORE
+    # prefix-cache admission so legacy MTP absorb paths (without DFly2) never
+    # restore or save target KV without matching draft KV.
+    from ignition.recipes.hy4 import runtime as _rt
+    spec = getattr(ctx, "spec", None)
+    spec_temp = float(params.get("temperature", 0.9) or 0.0)
+    spec_top_k = int(params.get("top_k", -1) or -1)
+    spec_top_p = float(params.get("top_p", 1.0) or 1.0)
+    spec_filtered = spec_top_k > 0 or spec_top_p < 1.0
+    spec_sampling = (spec_temp > 0.0 and spec_top_k <= 64 and 0.0 < spec_top_p <= 1.0
+                     and (not spec_filtered or _rt.SWITCHES.get("spec_filter") == "on"))
+    use_spec = (spec is not None and _rt.SWITCHES.get("spec") == "on" and n > 1
+                and ((row == 0 and not admit_only) or spec_absorb)
+                and max_new > 1 and not params.get("nll")
+                and (spec_temp <= 0.0 or (spec_sampling and _rt.SWITCHES.get("spec_sample") == "on")))
+    is_dfly = bool(getattr(decoder, "has_dfly", False))
+    need_absorb = use_spec and not is_dfly
+
     # ---- prefix-cache admission (HY4_PREFIX_CACHE=on) -----------------------
     # Rank 0 alone walks the index; the compact RestorePlan rides the existing
     # Gloo object broadcast so all 8 ranks restore the same slots in lockstep.
     # Restore runs after release() and before any prefill forward, never inside
-    # forward_overlapped. NLL probes and single-token prompts get an empty plan.
+    # forward_overlapped. NLL probes, single-token prompts, and legacy MTP
+    # absorb requests get an empty plan.
     hit = 0
     pc_on = _pc_active(ctx)
     pc_item = cmd.get("prefix_cache_item")
@@ -1296,12 +1302,11 @@ def _run_generate_steps_body(ctx, cmd, pc_state, *, row=0, admit_only=False, pre
     pc_spans = []
     pc_cache = None
     pc_block_tokens = 0
+    pc_active = False
     if pc_on:
-        from ignition.recipes.hy4.prefix_cache import clamp_hit_tokens
-
         pc_cache = ctx.prefix_cache
         pc_block_tokens = int(pc_cache.block_tokens)
-        pc_active = not params.get("nll") and n > 1
+        pc_active = not params.get("nll") and n > 1 and not need_absorb
         if vgrids:
             _cfg = decoder.config.text
             pc_spans = _pc_image_spans(ids, vgrids,
@@ -1309,16 +1314,20 @@ def _run_generate_steps_body(ctx, cmd, pc_state, *, row=0, admit_only=False, pre
                                        int(_cfg["image_token_id"]))
         t_pc = time.monotonic()
         if ctx.rank == 0:
-            pc_keys = (pc_cache.compute_block_keys(
-                ids, image_spans=pc_spans,
-                image_hashes=((pc_item.get("vision_hashes") or [])
-                              if pc_item is not None else []))
-                if pc_active else [])
-            # lookup_rank0 treats max_hit_tokens as an exclusive token count and
-            # clamps to (max_hit_tokens - 1); +1 keeps the full image-safe hit.
-            max_hit = (clamp_hit_tokens(n, n, pc_spans, pc_block_tokens) + 1
-                       if pc_active else 0)
-            box = [pc_cache.lookup_rank0(pc_keys, max_hit)]
+            if pc_active:
+                cached_keys = (pc_item.get("_pc_keys")
+                               if pc_item is not None else None)
+                want_n = n // pc_block_tokens if pc_block_tokens else 0
+                if cached_keys is not None and len(cached_keys) == want_n:
+                    pc_keys = cached_keys
+                else:
+                    pc_keys = pc_cache.compute_block_keys(
+                        ids, image_spans=pc_spans,
+                        image_hashes=((pc_item.get("vision_hashes") or [])
+                                      if pc_item is not None else []))
+                box = [pc_cache.lookup_rank0(pc_keys, n, image_spans=pc_spans)]
+            else:
+                box = [pc_cache._empty_plan()]
         else:
             box = [None]
         dist.broadcast_object_list(box, src=0)
@@ -1327,12 +1336,25 @@ def _run_generate_steps_body(ctx, cmd, pc_state, *, row=0, admit_only=False, pre
         if planned_hit > 0:
             hit = int(pc_cache.restore_rank(
                 decoder, row, restore_plan, total_tokens=n,
-                short_capacity=int(getattr(decoder.cache, "short_capacity", 0) or 0)))
-        gpu_blocks = ((hit // pc_block_tokens)
-                      if restore_plan.get("tier1_src_row") is not None else 0)
-        ram_blocks = sum(1 for v in (restore_plan.get("ram_slots") or ()) if v is not None)
-        disk_blocks = sum(1 for v in (restore_plan.get("disk_slots") or ()) if v is not None)
+                short_capacity=int(getattr(decoder.cache, "short_capacity", 0) or 0),
+                image_spans=pc_spans))
         if ctx.rank == 0:
+            # This row is about to be mutated by prefill and decode: drop any
+            # Tier-1 warm tag on it now (any other warm source row stays intact).
+            pc_cache.drop_tier1(row)
+            loop_ref = getattr(ctx, "loop", None)
+            if loop_ref is not None:
+                loop_ref.warm_rows.pop(row, None)
+                loop_ref._warm_used.pop(row, None)
+            honored_blocks = hit // pc_block_tokens if pc_block_tokens else 0
+            gpu_blocks = (honored_blocks
+                          if restore_plan.get("tier1_src_row") is not None else 0)
+            ram_blocks = sum(
+                1 for v in (restore_plan.get("ram_slots") or ())[:honored_blocks]
+                if v is not None)
+            disk_blocks = sum(
+                1 for v in (restore_plan.get("disk_slots") or ())[:honored_blocks]
+                if v is not None)
             trace(0, f"prefix cache: hit {hit}/{n} tok "
                      f"(gpu={gpu_blocks}, ram={ram_blocks}, disk={disk_blocks}) "
                      f"in {(time.monotonic() - t_pc) * 1000.0:.1f} ms.")
@@ -1386,24 +1408,6 @@ def _run_generate_steps_body(ctx, cmd, pc_state, *, row=0, admit_only=False, pre
         if ctx.rank == 0:
             trace(0, f"vision encode: {len(use_grids)} image(s), {n_vis} tokens "
                      f"in {time.monotonic() - t_vis:.3f} s (rope_delta={rope_delta})")
-    # consult18 P4: greedy requests decode by MTP speculation (spec.py); the
-    # prefill then also absorbs every prompt row into the draft KV.
-    from ignition.recipes.hy4 import runtime as _rt
-    spec = getattr(ctx, "spec", None)
-    spec_temp = float(params.get("temperature", 0.9) or 0.0)
-    # consult18 P5: temperature-only sampling speculates too (spec_sample.py);
-    # top-k / top-p requests decode plainly.
-    spec_top_k = int(params.get("top_k", -1) or -1)
-    spec_top_p = float(params.get("top_p", 1.0) or 1.0)
-    spec_filtered = spec_top_k > 0 or spec_top_p < 1.0
-    # consult18 P7: top-k (<= 64) / top-p requests speculate too (device filter,
-    # spec_sample.filter_scores; an uncovered nucleus falls back to plain decoding)
-    spec_sampling = (spec_temp > 0.0 and spec_top_k <= 64 and 0.0 < spec_top_p <= 1.0
-                     and (not spec_filtered or _rt.SWITCHES.get("spec_filter") == "on"))
-    use_spec = (spec is not None and _rt.SWITCHES.get("spec") == "on" and n > 1
-                and ((row == 0 and not admit_only) or spec_absorb)
-                and max_new > 1 and not params.get("nll")
-                and (spec_temp <= 0.0 or (spec_sampling and _rt.SWITCHES.get("spec_sample") == "on")))
     last_hidden = None
     if n == 1:
         t = torch.tensor([[ids[0]]], dtype=torch.int64, device=dev)
@@ -1422,8 +1426,6 @@ def _run_generate_steps_body(ctx, cmd, pc_state, *, row=0, admit_only=False, pre
         # one overlapped pair — two CHUNK-row halves on two lanes. (Not for
         # the NLL probe: its all-row logits of a pair would be ~1 GB.)
         full = max(ctx.widths)
-        is_dfly = bool(getattr(decoder, "has_dfly", False))
-        need_absorb = use_spec and not is_dfly
         pending = None
         decoder.embed_sink = {} if need_absorb else None
 
@@ -1487,12 +1489,13 @@ def _run_generate_steps_body(ctx, cmd, pc_state, *, row=0, admit_only=False, pre
             # one row gathered for the last.
             last = index == len(steps) - 1
             need_hidden = need_absorb or (use_spec and is_dfly and last)
+            step_shape = decode_shape if w == 1 else ctx.shapes[w]
             if params.get("nll"):
                 # consult18 stage 0b: every row's full-vocabulary logits (a probe,
                 # not a serving path), scored against the next prompt token.
                 decoder.logits_root_host = True       # rank 0's host only (see decoder)
                 try:
-                    logits = decoder.forward(t, request_rows=[row], call_shape=ctx.shapes[w],
+                    logits = decoder.forward(t, request_rows=[row], call_shape=step_shape,
                                              logits_rows="all",
                                              rope_positions=chunk_rope, mm_embeds=chunk_mm)
                 finally:
@@ -1531,12 +1534,12 @@ def _run_generate_steps_body(ctx, cmd, pc_state, *, row=0, admit_only=False, pre
                         t, half_shape=ctx.shapes[full], logits_rows=real - 1 if last else "none",
                         row=row, rope_positions=chunk_rope, mm_embeds=chunk_mm)
             elif need_hidden:
-                logits, post, _ = decoder.forward(t, request_rows=[row], call_shape=ctx.shapes[w],
+                logits, post, _ = decoder.forward(t, request_rows=[row], call_shape=step_shape,
                                                   logits_rows=real - 1 if last else "none",
                                                   return_hidden=True,
                                                   rope_positions=chunk_rope, mm_embeds=chunk_mm)
             else:
-                logits = decoder.forward(t, request_rows=[row], call_shape=ctx.shapes[w],
+                logits = decoder.forward(t, request_rows=[row], call_shape=step_shape,
                                          logits_rows=real - 1 if last else "none",
                                          rope_positions=chunk_rope, mm_embeds=chunk_mm)
             decoder.append([row], real)
@@ -1576,7 +1579,9 @@ def _run_generate_steps_body(ctx, cmd, pc_state, *, row=0, admit_only=False, pre
         # ALWAYS paired with save_rank on all 8 ranks, empty plans included.
         if pc_on:
             skip = hit // pc_block_tokens if pc_block_tokens else 0
-            _pc_save_committed(ctx, decoder, row, pc_keys, skip, pc_state)
+            _pc_save_committed(ctx, decoder, row, pc_keys if pc_active else [], skip, pc_state)
+            if ctx.rank == 0 and pc_active and pc_item is not None and pc_keys:
+                pc_item["_pc_committed_keys"] = pc_keys
         if n >= 4096:
             # the engine's prefill wall (first chunk to the last chunk's enqueue + absorb;
             # paused intervals included when chunked) — TTFT minus HTTP/template/queue
@@ -1992,7 +1997,6 @@ def serve_http(ctx):
                 vision_grids = []
                 vision_u8 = None
                 pc_hashes = None
-                pc_spans = None
                 if "messages" in body:
                     norm_messages, vision_u8_list, vision_grids = extract_and_prepare_multimodal_messages(
                         body["messages"],
@@ -2025,11 +2029,6 @@ def serve_http(ctx):
                                     u.detach().cpu().contiguous().numpy().tobytes(),
                                     digest_size=16).digest()
                                 for u in vision_u8_list]
-                            cfg = ctx.model_config_raw
-                            pc_spans = _pc_image_spans(
-                                ids, vision_grids,
-                                int(cfg["image_start_token_id"]),
-                                int(cfg["image_token_id"]))
                         vision_u8 = pack_u8_images(vision_u8_list)
                         del vision_u8_list
                 elif "prompt" in body:
@@ -2079,7 +2078,6 @@ def serve_http(ctx):
                 item["vision_u8"] = vision_u8
                 if pc_hashes is not None:
                     item["vision_hashes"] = pc_hashes
-                    item["vision_spans"] = pc_spans
             if stream:
                 item["stream_q"] = queue.Queue()
             self._enqueue(item)
@@ -2305,10 +2303,82 @@ class BatchLoop:
         self.prefill_long = 8192    # ... from this many prompt tokens
         self.prefill_every = int(os.environ.get("HY4_PREFILL_EVERY") or 24)
         self._since_chunk = 0
+        self._prefill_rr = -1       # every rank: deterministic round-robin prefill cursor
+        self.warm_rows = OrderedDict()  # rank 0: row -> {"keys", "used_local"} (Tier-1 LRU, <= 8)
+        self._warm_used = {}        # rank 0: row -> local slots preserving Tier-1 KV across relocations
+        self._finished_items = {}   # rank 0: row -> finished item awaiting release processing
+        self._warm_row_limit = 8
         self._bs_inv = None         # the staged per-slot 1/T (re-staged when it changes)
         self._bs_rows_t = (None, None)
         self.bspec_rounds = self.bspec_accepted = self.bspec_slots = 0
         self.liveness = ctx.liveness = PlanLiveness(self.rank)
+
+    # ---- Tier-1 warm idle GPU row bookkeeping (rank 0) -----------------
+    def _pc_item_keys_and_spans(self, item):
+        """Rank 0: compute and cache block keys + image spans for ``item``."""
+        cache = getattr(self.ctx, "prefix_cache", None)
+        if not _pc_active(self.ctx) or item is None:
+            return [], []
+        params = item.get("params") or {}
+        ids = item.get("tokens") or ()
+        if params.get("nll") or len(ids) <= 1:
+            return [], []
+        spans = []
+        vgrids = item.get("vision_grids") or []
+        if vgrids:
+            _cfg = self.ctx.decoder.config.text
+            spans = _pc_image_spans(ids, vgrids,
+                                    int(_cfg["image_start_token_id"]),
+                                    int(_cfg["image_token_id"]))
+        want_n = len(ids) // int(cache.block_tokens) if cache.block_tokens else 0
+        keys = item.get("_pc_keys")
+        if keys is None or len(keys) != want_n:
+            keys = cache.compute_block_keys(
+                ids, image_spans=spans,
+                image_hashes=(item.get("vision_hashes") or []))
+            item["_pc_keys"] = keys
+        return keys, spans
+
+    def _mark_warm(self, row, item):
+        """Rank 0: retain a finished row's committed KV as a Tier-1 warm row."""
+        if self.rank != 0 or not _pc_active(self.ctx) or item is None:
+            return False
+        keys = item.get("_pc_committed_keys")
+        if not keys:
+            return False
+        cache = self.ctx.prefix_cache
+        used_local = len(keys) * int(cache.local_slots_per_block)
+        if used_local <= 0 or int(self.ctx.decoder.cache.cap_of(row)) < used_local:
+            return False
+        cache.drop_tier1(row)
+        cache.mark_tier1(row, keys, len(keys))
+        self.warm_rows.pop(row, None)
+        self.warm_rows[row] = {"keys": keys, "used_local": used_local}
+        self._warm_used[row] = used_local
+        while len(self.warm_rows) > self._warm_row_limit:
+            ev_r, _ = self.warm_rows.popitem(last=False)
+            self._warm_used.pop(ev_r, None)
+            cache.drop_tier1(ev_r)
+        return True
+
+    def _evict_warm(self, row):
+        """Rank 0: drop a row from Tier-1 warm tracking."""
+        if self.rank != 0:
+            return
+        self.warm_rows.pop(row, None)
+        self._warm_used.pop(row, None)
+        if _pc_active(self.ctx):
+            self.ctx.prefix_cache.drop_tier1(row)
+
+    def _evict_lru_warm(self, ext, protected=()):
+        """Rank 0: evict the oldest non-protected warm row's VRAM extent."""
+        for r in list(self.warm_rows):
+            if r in protected:
+                continue
+            ext[r] = (ext[r][0], 0)
+            self._evict_warm(r)
+            return True
+        return False
 
     # ---- rank 0 --------------------------------------------------------
     def _pop(self, block, timeout=None):
@@ -2356,6 +2426,8 @@ class BatchLoop:
         item = req.item
         if finish == "cancelled":
             trace(0, f"request stopped after {len(req.out)} tokens: the client left")
+        if item.get("_pc_committed_keys"):
+            self._finished_items[req.row] = item
         self._push(req)
         item["result"] = (req.out, finish)
         item["nll"] = None
@@ -2372,18 +2444,29 @@ class BatchLoop:
 
     def _plan(self):
         ctx = self.ctx
+        if _SHUTDOWN_REQUESTED:
+            return None, []
+        pc_on = _pc_active(ctx)
         release, self.pending_release = self.pending_release, []
         for row, req in list(self.active.items()):
             if req.item["cancel"].is_set():
                 del self.active[row]
                 self._finish(req, "cancelled")
                 release.append(row)
+        for r in release:
+            fin_item = self._finished_items.pop(r, None)
+            if pc_on and fin_item is not None and fin_item.get("_pc_committed_keys"):
+                self._mark_warm(r, fin_item)
+            else:
+                self._evict_warm(r)
         first = None
         # c8 L17: a long admission whose client left stops prefilling
         abort = [r for r, st in self.prefilling.items()
                  if st.get("item") is not None and st["item"]["cancel"].is_set()]
         for r in abort:
             self._finish(_Req(self.prefilling[r]["item"], r, [], sent=0), "cancelled")
+            self._finished_items.pop(r, None)
+            self._evict_warm(r)
         if not self.active and self.inflight is not None:
             # consume the last enqueued step before idling
             return {"kind": "batch", "release": release, "admit": [], "carry": [],
@@ -2405,10 +2488,21 @@ class BatchLoop:
             elif self.deferred:
                 item = self.deferred.pop(0)
             else:
-                # never block here: the followers wait for this plan in gloo (30 min
-                # deadline), so a quiet serve broadcasts an idle tick instead
-                item = self._pop(block=True, timeout=IDLE_TICK_S)
+                # never block long here: check SIGTERM every <= 0.5 s and
+                # broadcast an idle tick at least every IDLE_TICK_S so
+                # followers stay inside the Gloo deadline.
+                deadline = time.monotonic() + IDLE_TICK_S
+                item = None
+                while item is None:
+                    if _SHUTDOWN_REQUESTED:
+                        return None, []
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    item = self._pop(block=True, timeout=min(0.5, rem))
                 if item is None:
+                    if _SHUTDOWN_REQUESTED:
+                        return None, []
                     return {"kind": "idle", "release": release, "abort": abort}, []
             if item.get("op") == "exec":
                 return {"kind": "exec", "path": item["path"], "release": release,
@@ -2418,7 +2512,19 @@ class BatchLoop:
                 extents = None
                 if self._dyn():
                     # c8 L6b: a lone request takes the whole pool (shrunk on demand later)
-                    extents = self._dyn_solo(release)
+                    extents = self._dyn_solo(release, item=item)
+                elif pc_on:
+                    for wr in list(self.warm_rows):
+                        if wr != 0:
+                            self._evict_warm(wr)
+                    if 0 in self.warm_rows:
+                        keys, spans = self._pc_item_keys_and_spans(item)
+                        if not (keys and ctx.prefix_cache.peek_tier1_row(
+                                keys, len(item.get("tokens") or ()),
+                                image_spans=spans) == 0):
+                            self._evict_warm(0)
+                        else:
+                            self.warm_rows.pop(0, None)
                 self._start(item, 0)
                 return ({"kind": "solo", "release": release, "tokens": item["tokens"],
                          "max_new": item["max_new"], "params": item["params"],
@@ -2426,9 +2532,9 @@ class BatchLoop:
                          "extents": extents, "abort": abort}, [item])
             first = item
         free = [r for r in range(self.rows) if r not in self.active and r not in self.prefilling]
-        # c8 L6: the widest row (0) is kept for the prompts that need it; a long
-        # prompt waits for it (deferred) while shorter ones keep being admitted
-        free.sort(key=lambda r: (r == 0, r))
+        # c8 L6: prefer empty non-warm rows first, keeping warm Tier-1 rows intact
+        # for prefix hits, and keeping the widest row (0) for prompts that need it.
+        free.sort(key=lambda r: (r in self.warm_rows, r == 0, r))
         big_waiting = getattr(self, "big_waiting", None)
         if big_waiting is None:
             big_waiting = self.big_waiting = []
@@ -2446,9 +2552,21 @@ class BatchLoop:
                 self.deferred.append(item)
                 continue
             admits.append(item)
-        rows, placed = [], []
+        rows, placed, warm_reuse = [], [], set()
         pool = list(free)
         for item in admits:
+            if pc_on and self.warm_rows:
+                keys, spans = self._pc_item_keys_and_spans(item)
+                w_row = (ctx.prefix_cache.peek_tier1_row(
+                    keys, len(item.get("tokens") or ()), image_spans=spans)
+                    if keys else None)
+                if (w_row is not None and w_row in pool
+                        and (not self._needs_big(item) or w_row == 0)):
+                    pool.remove(w_row)
+                    rows.append(w_row)
+                    placed.append(item)
+                    warm_reuse.add(w_row)
+                    continue
             if self._needs_big(item):
                 if 0 in pool:
                     pool.remove(0)
@@ -2462,7 +2580,14 @@ class BatchLoop:
                 placed.append(item)
         extents = None
         if self._dyn():
-            placed, rows, extents = self._dyn_place(placed, rows, release)
+            placed, rows, extents = self._dyn_place(
+                placed, rows, release, warm_reuse=warm_reuse)
+        elif pc_on:
+            for r in rows:
+                if r in warm_reuse:
+                    self.warm_rows.pop(r, None)
+                elif r in self.warm_rows:
+                    self._evict_warm(r)
         for item, row in zip(placed, rows):
             self._start(item, row)
         # c8 L17: long prompts prefill chunk by chunk between the loop's rounds
@@ -2510,10 +2635,15 @@ class BatchLoop:
         return min(w, int(c.cap_limit))
 
     def _used_local(self, row):
-        """Local slots a row has written (its length, in-flight rounds and pads included)."""
+        """Local slots a row has written (its length, in-flight rounds, pads,
+        or retained Tier-1 warm prefix included)."""
         c = self.ctx.decoder.cache
         L = int(self.ctx.decoder._row_lengths.get(row, 0))
-        return min(-(-(L + 64) // c.world), c.cap_of(row))
+        used = min(-(-(L + 64) // c.world), c.cap_of(row))
+        warm_used = self._warm_used.get(row, 0)
+        if warm_used > used:
+            used = min(warm_used, c.cap_of(row))
+        return used
 
     def _first_fit(self, ext, n, exclude=()):
         c = self.ctx.decoder.cache
@@ -2540,11 +2670,16 @@ class BatchLoop:
             ext[r] = (at, cap)
             at += cap
 
-    def _room(self, ext, moves, n, exclude=()):
-        """A base for n slots: first fit, else after compaction, else after shrinking
-        every extent to its need and compacting; None when the pool cannot hold it."""
+    def _room(self, ext, moves, n, exclude=(), protected=()):
+        """A base for n slots: first fit, else after evicting LRU warm idle
+        rows, else after compaction, else after shrinking every extent to its
+        need and compacting; None when the pool cannot hold it."""
         base = self._first_fit(ext, n, exclude)
+        while base is None and self._evict_lru_warm(ext, protected):
+            base = self._first_fit(ext, n, exclude)
         if base is None:
+            while self._evict_lru_warm(ext, protected):
+                pass
             self._compact(ext, moves)
             base = self._first_fit(ext, n, exclude)
         if base is None:
@@ -2552,22 +2687,39 @@ class BatchLoop:
             base = self._first_fit(ext, n, exclude)
         return base
 
-    def _dyn_solo(self, release):
+    def _dyn_solo(self, release, item=None):
         c = self.ctx.decoder.cache
+        for wr in list(self.warm_rows):
+            if wr != 0:
+                self._evict_warm(wr)
+        if 0 in self.warm_rows:
+            keep0 = False
+            if _pc_active(self.ctx) and item is not None and c.base_of(0) == 0:
+                keys, spans = self._pc_item_keys_and_spans(item)
+                if keys and self.ctx.prefix_cache.peek_tier1_row(
+                        keys, len(item.get("tokens") or ()), image_spans=spans) == 0:
+                    keep0 = True
+            if keep0:
+                self.warm_rows.pop(0, None)
+            else:
+                self._evict_warm(0)
         ext = {r: (0, 0) for r in range(self.rows)}
         ext[0] = (0, min(int(c.cap_limit), self.rows * c.local_capacity))
         return {"moves": [], "bases": [ext[r][0] for r in range(self.rows)],
                 "caps": [ext[r][1] for r in range(self.rows)]}
 
-    def _dyn_place(self, placed, rows, release):
+    def _dyn_place(self, placed, rows, release, warm_reuse=()):
         """Grow the active rows that near their extent's end, then grant each
-        admission its extent; an admission that does not fit waits (front of the
-        queue), an active row that cannot grow finishes ("length")."""
+        admission its extent; idle Tier-1 warm rows keep their extents until
+        evicted for VRAM pressure; an admission that does not fit waits (front
+        of the queue), an active row that cannot grow finishes ("length")."""
         c = self.ctx.decoder.cache
         ext = {r: (c.base_of(r), c.cap_of(r)) for r in range(self.rows)}
-        live = set(self.active) | set(self.prefilling)
+        protected = set(warm_reuse)
+        keep_ext = (set(self.active) | set(self.prefilling)
+                    | set(self.warm_rows) | protected)
         for r in range(self.rows):
-            if r not in live or r in release:
+            if r not in keep_ext:
                 ext[r] = (ext[r][0], 0)
         moves, changed = [], any(ext[r] != (c.base_of(r), c.cap_of(r)) for r in range(self.rows))
         for r in sorted(self.active):
@@ -2581,13 +2733,26 @@ class BatchLoop:
             if target <= cap:
                 continue
             changed = True
-            others = sorted((ob, ob + oc) for o, (ob, oc) in ext.items() if o != r and oc > 0)
-            if (b + target <= self.rows * c.local_capacity
-                    and not any(ob < b + target and oe > b for ob, oe in others)):
-                ext[r] = (b, target)                      # grows in place
-                continue
+            if b + target <= self.rows * c.local_capacity:
+                # Evict non-protected warm rows blocking in-place growth first.
+                blocking_warm = [
+                    o for o, (ob, oc) in ext.items()
+                    if o != r and oc > 0 and ob < b + target and ob + oc > b
+                    and o in self.warm_rows and o not in protected
+                ]
+                blocking_live = any(
+                    o != r and oc > 0 and ob < b + target and ob + oc > b
+                    and (o not in self.warm_rows or o in protected)
+                    for o, (ob, oc) in ext.items()
+                )
+                if not blocking_live:
+                    for o in blocking_warm:
+                        ext[o] = (ext[o][0], 0)
+                        self._evict_warm(o)
+                    ext[r] = (b, target)                      # grows in place
+                    continue
             ext[r] = (b, 0)
-            nb = self._room(ext, moves, target, exclude={r})
+            nb = self._room(ext, moves, target, exclude={r}, protected=protected)
             if nb is None:
                 ext[r] = (b, cap)
                 req = self.active.pop(r)
@@ -2628,7 +2793,53 @@ class BatchLoop:
         keep_items, keep_rows = [], []
         for item, row in zip(placed, rows):
             n = self._need_local(len(item.get("tokens") or ()))
-            base = self._room(ext, moves, n)
+            if row in warm_reuse:
+                b, cap = ext[row]
+                if n <= cap:
+                    self.warm_rows.pop(row, None)
+                    keep_items.append(item)
+                    keep_rows.append(row)
+                    continue
+                if b + n <= self.rows * c.local_capacity:
+                    blocking_warm = [
+                        o for o, (ob, oc) in ext.items()
+                        if o != row and oc > 0 and ob < b + n and ob + oc > b
+                        and o in self.warm_rows and o not in protected
+                    ]
+                    blocking_live = any(
+                        o != row and oc > 0 and ob < b + n and ob + oc > b
+                        and (o not in self.warm_rows or o in protected)
+                        for o, (ob, oc) in ext.items()
+                    )
+                    if not blocking_live:
+                        for o in blocking_warm:
+                            ext[o] = (ext[o][0], 0)
+                            self._evict_warm(o)
+                        ext[row] = (b, n)
+                        changed = True
+                        self.warm_rows.pop(row, None)
+                        keep_items.append(item)
+                        keep_rows.append(row)
+                        continue
+                ext[row] = (b, 0)
+                nb = self._room(ext, moves, n, exclude={row}, protected=protected)
+                if nb is None:
+                    ext[row] = (b, cap)
+                    self.deferred_mem = getattr(self, "deferred_mem", [])
+                    self.deferred_mem.append(item)
+                    continue
+                moves.append((row, b, nb, self._used_local(row)))
+                ext[row] = (nb, n)
+                changed = True
+                self.warm_rows.pop(row, None)
+                keep_items.append(item)
+                keep_rows.append(row)
+                continue
+            if row in self.warm_rows:
+                ext[row] = (ext[row][0], 0)
+                self._evict_warm(row)
+                changed = True
+            base = self._room(ext, moves, n, protected=protected)
             if base is None:
                 self.deferred_mem = getattr(self, "deferred_mem", [])
                 self.deferred_mem.append(item)
@@ -2700,7 +2911,11 @@ class BatchLoop:
             self._row_reqs = dict(self.active) if rank == 0 else None
             self._pending = self.inflight
             self._drain()
-        row = min(self.prefilling)
+        # Deterministic round-robin across prefilling rows (identical on all
+        # ranks) prevents lower-numbered rows from starving higher rows.
+        waiting = sorted(self.prefilling)
+        row = next((r for r in waiting if r > self._prefill_rr), waiting[0])
+        self._prefill_rr = row
         st = self.prefilling[row]
         self._bind(st.get("item"))
         try:
@@ -2805,10 +3020,6 @@ class BatchLoop:
             ctx.decoder.release(plan["release"])
             for row in plan["release"]:
                 self.bs_rows.pop(row, None)
-            if rank == 0 and pc_on:
-                # The wiped GPU row can no longer hold any Tier-1 prefix.
-                for row in plan["release"]:
-                    ctx.prefix_cache.drop_tier1(row)
         if plan.get("extents"):
             self._apply_extents(plan["extents"])
         self._drop_aborted(plan.get("abort", ()))
@@ -2934,6 +3145,11 @@ class BatchLoop:
             else:
                 self._finish(req, finish)
                 item["nll"] = getattr(ctx, "last_nll", None)
+                self._finished_items.pop(0, None)
+                if _pc_active(ctx) and item.get("_pc_committed_keys"):
+                    self._mark_warm(0, item)
+                else:
+                    self._evict_warm(0)
         self._bind(None)
 
     def _batch(self, plan, items, *, admit_u8=None):
@@ -3697,16 +3913,16 @@ def main():
                              else "off"),
                     help="reuse committed prompt KV across requests (HY4_PREFIX_CACHE; off by default)")
     ap.add_argument("--prefix-cache-ram-gb", type=float,
-                    default=float(os.environ.get("HY4_PREFIX_CACHE_RAM_GB", "0")),
+                    default=float(os.environ.get("HY4_PREFIX_CACHE_RAM_GB") or 0),
                     help="total pinned host RAM for Tier 2, split over the CP ranks (GiB)")
     ap.add_argument("--prefix-cache-disk-gb", type=float,
-                    default=float(os.environ.get("HY4_PREFIX_CACHE_DISK_GB", "0")),
+                    default=float(os.environ.get("HY4_PREFIX_CACHE_DISK_GB") or 0),
                     help="total NVMe budget for Tier 3, split over the CP ranks (GB)")
     ap.add_argument("--prefix-cache-dir",
-                    default=os.environ.get("HY4_PREFIX_CACHE_DIR", "/prefix-cache"),
+                    default=(os.environ.get("HY4_PREFIX_CACHE_DIR") or "/prefix-cache"),
                     help="container mount point of the Tier 3 slot store")
     ap.add_argument("--prefix-cache-block-tokens", type=int,
-                    default=int(os.environ.get("HY4_PREFIX_CACHE_BLOCK_TOKENS", "1024")),
+                    default=int(os.environ.get("HY4_PREFIX_CACHE_BLOCK_TOKENS") or 1024),
                     help="global tokens per cached block (must divide the CP world)")
     args = ap.parse_args()
 
@@ -4417,11 +4633,22 @@ def main():
         # RAM and NVMe pools here, never inside the Phase A/B VRAM budget.
         ctx.prefix_cache = None
         ctx.prefix_cache_on = False
-        if (args.prefix_cache == "on"
-                or os.environ.get("HY4_PREFIX_CACHE") == "on"):
-            import atexit
-            import signal
+        import atexit
+        import signal
 
+        def _on_sigterm(signum, frame):
+            # Signal handlers must stay async-signal-safe: flip a flag only.
+            # Rank 0 exits BatchLoop.iterate() via plan=None broadcast so all
+            # 8 ranks drain and flush the prefix cache cleanly in main().
+            global _SHUTDOWN_REQUESTED
+            _SHUTDOWN_REQUESTED = True
+
+        try:
+            signal.signal(signal.SIGTERM, _on_sigterm)
+        except (ValueError, OSError, AttributeError):
+            pass
+
+        if args.prefix_cache == "on":
             from ignition.recipes.hy4.prefix_cache import Hy4PrefixCache
 
             ctx.prefix_cache = Hy4PrefixCache(
@@ -4430,7 +4657,8 @@ def main():
                 ram_gb=args.prefix_cache_ram_gb,
                 disk_gb=args.prefix_cache_disk_gb,
                 cache_dir=args.prefix_cache_dir,
-                ctx=ctx, decoder=ctx.decoder, dist_group=dist)
+                ctx=ctx, decoder=ctx.decoder, dist_group=dist,
+                model_dir=args.snapshot)
             # All ranks must agree: a rank with unusable geometry disables the
             # feature everywhere rather than wedging a Gloo broadcast.
             flags = [None] * world
@@ -4439,20 +4667,12 @@ def main():
 
             def _pc_shutdown():
                 try:
-                    ctx.prefix_cache.flush_and_close()
+                    if ctx.prefix_cache is not None:
+                        ctx.prefix_cache.flush_and_close(timeout=35.0)
                 except Exception as exc:
                     trace(rank, f"prefix cache shutdown: {exc}")
 
             atexit.register(_pc_shutdown)
-            try:
-                def _pc_sigterm(signum, frame):
-                    _pc_shutdown()
-                    signal.signal(signum, signal.SIG_DFL)
-                    os.kill(os.getpid(), signum)
-
-                signal.signal(signal.SIGTERM, _pc_sigterm)
-            except (ValueError, OSError, AttributeError):
-                pass
             if rank == 0:
                 trace(0, f"prefix cache: enabled={ctx.prefix_cache_on} "
                          f"ram_gb={args.prefix_cache_ram_gb} "
@@ -4488,6 +4708,16 @@ def main():
             pass
         trace(rank, "shutdown")
     finally:
+        if getattr(ctx, "http", None) is not None:
+            try:
+                ctx.http.shutdown()
+            except Exception:
+                pass
+        if getattr(ctx, "prefix_cache", None) is not None:
+            try:
+                ctx.prefix_cache.flush_and_close(timeout=35.0)
+            except Exception as exc:
+                trace(rank, f"prefix cache flush_and_close: {exc}")
         try:
             dist.destroy_process_group()
         except Exception:
