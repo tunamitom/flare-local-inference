@@ -1489,7 +1489,7 @@ def _run_generate_steps_body(ctx, cmd, pc_state, *, row=0, admit_only=False, pre
             # one row gathered for the last.
             last = index == len(steps) - 1
             need_hidden = need_absorb or (use_spec and is_dfly and last)
-            step_shape = decode_shape if w == 1 else ctx.shapes[w]
+            step_shape = None if overlapped else (decode_shape if w == 1 else ctx.shapes[w])
             if params.get("nll"):
                 # consult18 stage 0b: every row's full-vocabulary logits (a probe,
                 # not a serving path), scored against the next prompt token.
