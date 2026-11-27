@@ -284,13 +284,19 @@ def clamp_hit_tokens(matched_block_tokens, total_tokens, image_spans=(),
     The result is a multiple of ``block_tokens`` that leaves at least one
     uncached tail token, and never falls strictly inside an image span: a
     boundary inside an image rounds down to that image's block-aligned
-    start, so a cached prefix either holds a whole image or none of it.
+    start, iterating to a fixed point so back-to-back images that share a
+    block boundary cannot leave the rounded hit inside an earlier image.
     """
     hit = min(int(matched_block_tokens), int(total_tokens) - 1)
     hit = (hit // block_tokens) * block_tokens
-    for (start, end, _grid, _dig) in _normalize_images(image_spans, ()):
-        if start < hit < end:
-            hit = (start // block_tokens) * block_tokens
+    spans = sorted(_normalize_images(image_spans, ()), reverse=True)
+    changed = True
+    while changed and hit > 0:
+        changed = False
+        for (start, end, _grid, _dig) in spans:
+            if start < hit < end:
+                hit = (start // block_tokens) * block_tokens
+                changed = True
     return max(hit, 0)
 
 

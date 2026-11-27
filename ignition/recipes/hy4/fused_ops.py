@@ -702,6 +702,10 @@ def index_scores_fused(q, x, weights_proj, key_rows, owned, *, width, scale_a, s
     return out
 
 
+_PREFILL_SCORE_BUFS = {}
+_PREFILL_SCORE_MIN_FLOATS = 32 << 20  # 128 MiB per stream (covers 2048x16384 and all sliced >128k blocks)
+
+
 def index_scores_prefill_fused(q, x, weights_proj, key_rows, owned, *, width, scale_a, scale_b,
                                block_w=None, steps=16):
     """Fused prefill indexer logits [rows, width] FP32 for rows > 64 (single
@@ -719,7 +723,20 @@ def index_scores_prefill_fused(q, x, weights_proj, key_rows, owned, *, width, sc
     wt = ((x.float() @ weights_proj.T) * float(scale_a)) * float(scale_b)
     if not wt.is_contiguous():
         wt = wt.contiguous()
-    out = torch.empty((rows, width), dtype=torch.float32, device=q.device)
+    need = rows * width
+    if q.is_cuda and need > 0 and not torch.cuda.is_current_stream_capturing():
+        # Reuse one fixed 128 MiB FP32 buffer per (device, CUDA stream) so
+        # growing prefill widths (4k -> 1M) never fragment CUDACachingAllocator
+        # into dozens of un-reusable variable-width segments across layers.
+        key = (q.device, int(torch.cuda.current_stream(q.device).cuda_stream))
+        buf = _PREFILL_SCORE_BUFS.get(key)
+        if buf is None or int(buf.numel()) < need:
+            cap = max(need, _PREFILL_SCORE_MIN_FLOATS)
+            buf = torch.empty((cap,), dtype=torch.float32, device=q.device)
+            _PREFILL_SCORE_BUFS[key] = buf
+        out = buf[:need].view(rows, width)
+    else:
+        out = torch.empty((rows, width), dtype=torch.float32, device=q.device)
     if width:
         if block_w is None and rows >= 64 and width >= 512:
             r_tile, mr_bw, mr_steps = 8, 64, 4

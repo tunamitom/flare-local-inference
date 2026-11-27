@@ -353,6 +353,16 @@ def test_multimodal_image_hashes_differentiate_and_boundary_never_splits_image()
     assert clamp(BLOCK_TOKENS, len(ids), []) == BLOCK_TOKENS
     # A tail-clamped hit of 2048 still never splits the image.
     assert clamp(3 * BLOCK_TOKENS, 2400, [span]) == BLOCK_TOKENS
+    # Back-to-back images sharing block boundaries must iterate to a fixed
+    # point so rounding down from image k never lands strictly inside image k-1.
+    back_to_back = [(10 + i * 4162, 10 + i * 4162 + 4160) for i in range(8)]
+    # Hit inside image 7 cascades cleanly down to 0 (none of images 0..7 split).
+    assert clamp(32 * BLOCK_TOKENS, 33346, back_to_back) == 0
+    # Hit covering all 8 images plus >=1 trailing block preserves all 8 images.
+    assert clamp(33 * BLOCK_TOKENS, 34000, back_to_back) == 33 * BLOCK_TOKENS
+    # A 1200-token text gap between image groups lets the first group survive.
+    gapped = [(10, 4170), (5400, 9560)]
+    assert clamp(9 * BLOCK_TOKENS, 9600, gapped) == 5 * BLOCK_TOKENS
 
 
 # ---------------------------------------------------------------------------
