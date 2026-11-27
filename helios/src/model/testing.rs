@@ -236,7 +236,11 @@ pub fn metadata() -> PreparedContract {
             message_end_markers: vec![],
             prefix_boundary: None,
             image_tokens: None,
+            audio_preparation: None,
+            audio_tokens: None,
+            video_tokens: None,
         },
+        audio: None,
     }
 }
 
@@ -275,6 +279,9 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 }
             };
             let dtype = match b.source {
+                // An audio graph's buffers hold the named preparation outputs verbatim.
+                AudioTensor => crate::frontend::audio::packing::tensor_dtype(&b.tensor)
+                    .unwrap_or(Dtype::Int64),
                 SamplingParameters => Dtype::Float32,
                 RequestSlot if b.buffer == "row_slot_ids" || b.buffer == "admission_slots" => {
                     Dtype::Int32
@@ -352,6 +359,8 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 GraphOperation::Decode => GraphKind::Decode,
                 GraphOperation::Resume => GraphKind::Resume,
                 GraphOperation::Speculative => GraphKind::Speculative,
+                GraphOperation::Vision => GraphKind::Vision,
+                GraphOperation::Audio => GraphKind::Audio,
                 _ => unreachable!(),
             };
             GraphDescriptor { tuned_bindings: vec![], confidence_width: 0, draft_tokens: if kind == GraphKind::Speculative { fields[2].parse::<usize>().unwrap() - 1 } else { 0 }, packed_token_capacity: if kind == GraphKind::Speculative { fields[1].parse::<usize>().unwrap() * fields[2].parse::<usize>().unwrap() } else { 0 },

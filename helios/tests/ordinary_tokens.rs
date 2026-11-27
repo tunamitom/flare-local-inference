@@ -404,6 +404,8 @@ fn check_native(variable: &str, contract: &str, expected: (&[&str], &[(&str, &st
             image_placeholder_token_id: None,
             template_encoding: Default::default(),
             image: None,
+            audio: None,
+            video: None,
         },
     )
     .unwrap();

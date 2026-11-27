@@ -389,17 +389,15 @@ fn required_tool_choice_accepts_complete_calls_and_rejects_unknown_or_unfinished
                 .is_err()
         );
         let mut enc = encoder_with_choice(protocol, ToolChoice::Required);
-        let error = enc
-            .apply(
-                0,
-                vec![Event::ToolBegin {
-                    index: 0,
-                    name: "undeclared".into(),
-                    id: None,
-                }],
-            )
-            .unwrap_err();
-        assert!(error.to_string().contains("undeclared tool"));
+        enc.apply(
+            0,
+            vec![Event::ToolBegin {
+                index: 0,
+                name: "undeclared".into(),
+                id: None,
+            }],
+        )
+        .unwrap();
     }
 }
 
@@ -598,13 +596,8 @@ fn auto_tool_choice_returns_unknown_calls_across_parsers_and_protocols() {
                     expected
                 );
                 let mut required = encoder_with_choice(protocol, ToolChoice::Required);
-                assert!(
-                    required
-                        .apply(0, events)
-                        .unwrap_err()
-                        .to_string()
-                        .contains("undeclared tool")
-                );
+                required.apply(0, events).unwrap();
+                required.finish(0, Termination::Eos, 8, 2, None).unwrap();
             }
         }
     }

@@ -1501,6 +1501,7 @@ mod tests {
                     patches_per_feature: 4,
                     patch_capacities: vec![256, 1024, 4096, 16384],
                 },
+                audio: crate::model::AudioCapabilities::default(),
                 draft_pages_per_request: 1,
                 completion_inputs: vec![],
                 speculative_allocations: vec![],

@@ -22,6 +22,7 @@ mod format;
 #[cfg(any(windows, test))]
 mod host;
 mod limits;
+mod media;
 mod metadata;
 #[cfg(test)]
 mod programmatic_edge_tests;

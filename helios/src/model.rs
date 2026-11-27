@@ -8,6 +8,8 @@
 
 pub mod admission;
 pub mod catalog;
+#[cfg(feature = "server")]
+pub mod media;
 pub mod contract;
 pub(crate) mod inputs;
 mod packing;
@@ -27,7 +29,8 @@ pub use inputs::{InputStep, pack_inputs};
 pub use packing::Inputs;
 #[cfg(feature = "server")]
 pub use prompt::{
-    declared_control_tokens, prepare_image_inputs, prepare_input, prepare_output, reasoning_delimiter_tokens,
+    declared_control_tokens, prepare_image_inputs, prepare_input, prepare_media_inputs, prepare_output,
+    reasoning_delimiter_tokens,
 };
 #[cfg(feature = "server")]
 pub(crate) use prompt::validate_conditioned_inputs;
@@ -82,6 +85,37 @@ impl VisionCapabilities {
             || self.patch_capacities.windows(2).any(|p| p[0] >= p[1])
         {
             return Err("invalid prepared vision capabilities".into());
+        }
+        Ok(())
+    }
+}
+
+/// Captured audio encoder graphs. Audio features share the vision feature arena, so the slot
+/// and per-window feature capacities stay in `VisionCapabilities`; each capacity here is the
+/// number of log-mel frames one graph encodes.
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-package"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-package"),
+    serde(deny_unknown_fields)
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct AudioCapabilities {
+    pub frame_capacities: Vec<usize>,
+}
+
+impl AudioCapabilities {
+    pub fn enabled(&self) -> bool {
+        !self.frame_capacities.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.frame_capacities.iter().any(|n| *n == 0 || *n > i32::MAX as usize)
+            || self.frame_capacities.windows(2).any(|p| p[0] >= p[1])
+        {
+            return Err("invalid prepared audio capacities".into());
         }
         Ok(())
     }
@@ -301,6 +335,7 @@ pub struct PreparedInput {
     pub data: PromptData,
     pub conditioning: Vec<crate::cache::ConditioningEvent>,
     pub conditioned_inputs: Vec<crate::frontend::images::PreparedImageInput>,
+    pub audio_inputs: Vec<crate::frontend::audio::PreparedAudioInput>,
 }
 
 pub fn scheduler_capabilities(config: &ModelConfig) -> SchedulerCapabilities {
@@ -309,6 +344,7 @@ pub fn scheduler_capabilities(config: &ModelConfig) -> SchedulerCapabilities {
         vocabulary: config.contract.vocabulary,
         page_tokens: config.contract.cache.page_tokens,
         vision: config.contract.vision.clone(),
+        audio: config.contract.audio.clone().unwrap_or_default(),
         draft_pages_per_request: config
             .contract
             .cache
@@ -425,13 +461,23 @@ pub fn validate_prompt_data(config: &ModelConfig, tokens: &[u32], data: &PromptD
         return Err("prompt arrays violate prepared geometry".into());
     }
     if let Some(layout) = &config.contract.frontend.image_tokens {
+        // Every conditioned feature token, of any media kind, occupies a feature position; all
+        // other tokens do not. Audio and video features share the vision arena and its indices.
+        let feature_tokens: Vec<u32> = [
+            Some(layout.feature_token),
+            config.contract.frontend.audio_tokens.as_ref().map(|layout| layout.feature_token),
+            config.contract.frontend.video_tokens.as_ref().map(|layout| layout.feature_token),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         if data.vision_token_indices.len() != tokens.len()
             || tokens
                 .iter()
                 .zip(&data.vision_token_indices)
-                .any(|(token, index)| (*token == layout.feature_token) != (*index >= 0))
+                .any(|(token, index)| feature_tokens.contains(token) != (*index >= 0))
         {
-            return Err("image feature tokens do not match their feature indices".into());
+            return Err("conditioned feature tokens do not match their feature indices".into());
         }
         if let Some(span) = &layout.span {
             if data.spans.iter().any(|s| {

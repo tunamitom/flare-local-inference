@@ -100,6 +100,8 @@ pub struct SchedulerCapabilities {
     /// Recurrent state and sliding windows occupy separately reserved continuation rows.
     pub page_tokens: usize,
     pub vision: crate::model::VisionCapabilities,
+    /// Captured audio encoder capacities; audio features share the vision feature arena.
+    pub audio: crate::model::AudioCapabilities,
     pub draft_pages_per_request: usize,
     /// Host completion inputs keyed by kind, batch, draft depth, width, packed rows and prefill rows.
     /// Graphs requiring these values drain before another generation round.
@@ -166,6 +168,7 @@ pub enum RequestPhase {
     Inbound,
     Restore,
     Vision,
+    Audio,
     Prefill,
     Resume,
     Decode,
@@ -188,24 +191,62 @@ struct BoundaryCapture {
     role: RetentionRole,
 }
 
+/// The graph work one conditioned input needs: a vision batch of patches, or one audio segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConditionedWork {
+    Vision { patches: usize },
+    /// `frames` mel frames at `capacity`, the captured graph capacity that covers them.
+    Audio { frames: usize, capacity: usize },
+}
+
+impl ConditionedWork {
+    pub(crate) fn phase(self) -> RequestPhase {
+        match self {
+            Self::Vision { .. } => RequestPhase::Vision,
+            Self::Audio { .. } => RequestPhase::Audio,
+        }
+    }
+
+    /// Graph capacity this work occupies.
+    fn capacity(self) -> Option<usize> {
+        match self {
+            Self::Vision { patches } => Some(patches),
+            Self::Audio { capacity, .. } => Some(capacity),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 #[cfg(any(feature = "server", test))]
 pub(crate) struct ConditionedInput {
     pub token_span: std::ops::Range<usize>,
     pub feature_range: std::ops::Range<usize>,
-    pub patches: usize,
+    pub work: ConditionedWork,
 }
 
 #[derive(Clone, Debug)]
 struct ConditionedWindow {
     #[cfg(any(feature = "server", test))]
     inputs: std::ops::Range<usize>,
+    /// Vision inputs at or before this window's end, counted over every window: the runtime
+    /// prepares images in that order and stops at this count while the window runs.
+    #[cfg(any(feature = "server", test))]
+    vision_end: usize,
     #[cfg(any(feature = "server", test))]
     token_start: usize,
     prefill_end: usize,
     #[cfg(any(feature = "server", test))]
     features: Vec<std::ops::Range<usize>>,
-    patches: VecDeque<usize>,
+    work: VecDeque<ConditionedWork>,
+}
+
+impl ConditionedWindow {
+    /// Whether a vision run in this window awaits the runtime's image preparation.
+    fn awaits_vision(&self) -> bool {
+        self.work
+            .iter()
+            .any(|work| matches!(work, ConditionedWork::Vision { .. }))
+    }
 }
 
 pub struct LiveRequest {
@@ -257,7 +298,7 @@ pub struct LiveRequest {
     last_use: Fence,
     pending: usize,
     terminal_snapshot_ready: bool,
-    vision_patches: VecDeque<usize>,
+    conditioned_steps: VecDeque<ConditionedWork>,
     prefill_spans: Vec<std::ops::Range<usize>>,
     copy_proposal: Option<speculation::CopyProposal>,
     pub(crate) decoded_sequence: decoded_history::DecodedSequence,
@@ -312,11 +353,13 @@ impl LiveRequest {
             self.prefix_snapshot
         }
     }
+    /// Vision inputs the runtime may prepare now: those at or before the current window's end,
+    /// in prompt order over every window.
     #[cfg(feature = "server")]
-    pub(crate) fn conditioned_input_end(&self) -> usize {
+    pub(crate) fn conditioned_vision_end(&self) -> usize {
         self.conditioned_windows
             .front()
-            .map_or(usize::MAX, |window| window.inputs.end)
+            .map_or(usize::MAX, |window| window.vision_end)
     }
     #[cfg(any(feature = "server", test))]
     pub(crate) fn conditioned_window_ready(&self) -> bool {
@@ -324,7 +367,7 @@ impl LiveRequest {
     }
     fn following_conditioned_window(&self) -> Option<&ConditionedWindow> {
         let window = self.conditioned_windows.front()?;
-        (self.vision_patches.is_empty() && self.consumed_tokens as usize == window.prefill_end)
+        (self.conditioned_steps.is_empty() && self.consumed_tokens as usize == window.prefill_end)
             .then(|| self.conditioned_windows.get(1))
             .flatten()
     }
@@ -337,8 +380,8 @@ impl LiveRequest {
             .map_or(self.prompt_tokens, |window| window.prefill_end)
     }
     fn prompt_phase(&self) -> RequestPhase {
-        if !self.vision_patches.is_empty() {
-            RequestPhase::Vision
+        if let Some(work) = self.conditioned_steps.front() {
+            work.phase()
         } else if self.consumed_tokens == self.prompt_tokens as u64 {
             RequestPhase::Resume
         } else {
@@ -1779,7 +1822,7 @@ impl RequestScheduler {
             last_use: Fence(0),
             pending: 0,
             terminal_snapshot_ready: false,
-            vision_patches: VecDeque::new(),
+            conditioned_steps: VecDeque::new(),
             prefill_spans: Vec::new(),
             growable_output: spec.growable_output,
             preempted: false,
@@ -2090,6 +2133,13 @@ impl RequestScheduler {
             .unwrap_or(0);
         let capacity = self.capabilities.vision.features_per_request;
         let merge = self.capabilities.vision.patches_per_feature;
+        let audio_maximum = self
+            .capabilities
+            .audio
+            .frame_capacities
+            .last()
+            .copied()
+            .unwrap_or(0);
         let request = self.request(handle)?;
         if request.last_use != Fence(0)
             || request.conditioned_features.is_some()
@@ -2103,17 +2153,32 @@ impl RequestScheduler {
                     || input.token_span.end <= request.consumed_tokens as usize
                     || input.feature_range.is_empty()
                     || input.feature_range.len() > capacity
-                    || input.patches == 0
-                    || input.patches > maximum
-                    || merge == 0
-                    || input.patches % merge != 0
-                    || input.feature_range.len() != input.patches / merge
+                    || match input.work {
+                        ConditionedWork::Vision { patches } => {
+                            patches == 0
+                                || patches > maximum
+                                || merge == 0
+                                || patches % merge != 0
+                                || input.feature_range.len() != patches / merge
+                        }
+                        ConditionedWork::Audio { frames, capacity } => {
+                            frames == 0
+                                || frames > capacity
+                                || capacity > audio_maximum
+                                || !self
+                                    .capabilities
+                                    .audio
+                                    .frame_capacities
+                                    .contains(&capacity)
+                        }
+                    }
             })
         {
-            return Err("conditioned inputs violate prompt or prepared vision geometry".into());
+            return Err("conditioned inputs violate prompt or prepared media geometry".into());
         }
         let mut windows: VecDeque<ConditionedWindow> = VecDeque::new();
         let mut features = 0usize;
+        let mut vision_inputs = 0usize;
         for (index, input) in inputs.iter().enumerate() {
             if windows.is_empty() || features + input.feature_range.len() > capacity {
                 if let Some(previous) = windows.back_mut() {
@@ -2121,18 +2186,21 @@ impl RequestScheduler {
                 }
                 windows.push_back(ConditionedWindow {
                     inputs: index..index,
+                    vision_end: vision_inputs,
                     token_start: input.token_span.start,
                     prefill_end: request.prompt_tokens,
                     features: vec![],
-                    patches: VecDeque::new(),
+                    work: VecDeque::new(),
                 });
                 features = 0;
             }
             let window = windows.back_mut().unwrap();
             window.inputs.end = index + 1;
             window.features.push(input.feature_range.clone());
-            window.patches.push_back(input.patches);
+            window.work.push_back(input.work);
             features += input.feature_range.len();
+            vision_inputs += usize::from(matches!(input.work, ConditionedWork::Vision { .. }));
+            window.vision_end = vision_inputs;
         }
         if windows.iter().any(|window| request.prefill_spans.iter().any(|span| {
             (span.start < window.token_start && window.token_start < span.end)
@@ -2148,7 +2216,7 @@ impl RequestScheduler {
             return Err("request generation cannot cover its conditioned input windows".into());
         }
         if let Some(window) = windows.front() {
-            self.set_vision_images(handle, &window.patches.iter().copied().collect::<Vec<_>>())?;
+            self.set_conditioned_work(handle, &window.work.iter().copied().collect::<Vec<_>>())?;
         }
         if windows.len() > 1 {
             // Unsubmitted page reservations may be rebound around the snapshot's backing pages.
@@ -2203,7 +2271,11 @@ impl RequestScheduler {
                 .front()
                 .map_or_else(Vec::new, |window| window.features.clone()),
         );
-        request.conditioned_inputs_ready = inputs.is_empty();
+        // Vision inputs are materialized on the preparation worker; audio segments are already
+        // decoded with the prompt, so a first window that holds only audio is ready at once.
+        request.conditioned_inputs_ready = windows
+            .front()
+            .is_none_or(|window| !window.awaits_vision());
         request.checkpoints.retain_window_ends(windows.iter().map(|window| window.prefill_end));
         request.conditioned_windows = windows;
         Ok(())
@@ -2240,15 +2312,21 @@ impl RequestScheduler {
         request.conditioned_windows.pop_front();
         let window = request.conditioned_windows.front().unwrap();
         request.conditioned_features = Some(window.features.clone());
-        request.vision_patches = window.patches.clone();
-        request.conditioned_inputs_ready = false;
+        request.conditioned_steps = window.work.clone();
+        // The runtime prepares this window's images from here on; audio needs none.
+        request.conditioned_inputs_ready = !window.awaits_vision();
         request.window_snapshot_ready = false;
         request.window_restore = true;
         request.phase = RequestPhase::Restore;
         Ok(next_handle)
     }
 
-    pub fn set_vision_images(&mut self, handle: RequestHandle, patches: &[usize]) -> Result<()> {
+    /// Reserves the shared feature slot and queues the window's conditioned graph runs.
+    pub(crate) fn set_conditioned_work(
+        &mut self,
+        handle: RequestHandle,
+        work: &[ConditionedWork],
+    ) -> Result<()> {
         let vision = &self.capabilities.vision;
         let maximum = *vision
             .patch_capacities
@@ -2256,28 +2334,71 @@ impl RequestScheduler {
             .ok_or("vision is unsupported")?;
         let maximum_features = vision.features_per_request;
         let merge = vision.patches_per_feature;
-        if patches.iter().try_fold(0usize, |total, count| total.checked_add(count / merge))
-            .is_none_or(|total| total > maximum_features)
-        {
-            return Err("images exceed prepared feature storage".into());
+        let audio_maximum = self
+            .capabilities
+            .audio
+            .frame_capacities
+            .last()
+            .copied()
+            .unwrap_or(0);
+        if work.is_empty() {
+            return Err("conditioned work must be assigned before request initialization".into());
+        }
+        // The window is admitted by the features it publishes, not by the shapes it runs.
+        let mut features = 0usize;
+        for item in work {
+            let count = match *item {
+                ConditionedWork::Vision { patches } => {
+                    if patches == 0 || patches > maximum || patches % merge != 0 {
+                        return Err("vision patches do not fit the prepared graphs".into());
+                    }
+                    patches / merge
+                }
+                ConditionedWork::Audio { frames, capacity } => {
+                    if frames == 0
+                        || frames > capacity
+                        || capacity > audio_maximum
+                        || !self.capabilities.audio.frame_capacities.contains(&capacity)
+                    {
+                        return Err("audio segment does not fit the prepared graphs".into());
+                    }
+                    // The encoder's own count is only known graph-side; the prompt already
+                    // carries it, and one feature is the smallest any segment can publish.
+                    1
+                }
+            };
+            features = features
+                .checked_add(count)
+                .filter(|total| *total <= maximum_features)
+                .ok_or("conditioned inputs exceed prepared feature storage")?;
         }
         let request = self.request_mut(handle)?;
         if request.last_use != Fence(0)
-            || !request.vision_patches.is_empty()
+            || !request.conditioned_steps.is_empty()
             || request.image_slot.is_some()
-            || patches.is_empty()
-            || patches
-                .iter()
-                .any(|count| *count == 0 || *count > maximum || *count % merge != 0)
         {
-            return Err("vision images must be assigned once before request initialization".into());
+            return Err("conditioned work must be assigned before request initialization".into());
         }
-        let slot = self.free_image_slots.pop_first().ok_or_else(|| crate::Error::admission(
-            crate::AdmissionError::Capacity, "image feature slots are occupied or awaiting GPU retirement"))?;
+        let slot = self.free_image_slots.pop_first().ok_or_else(|| {
+            crate::Error::admission(
+                crate::AdmissionError::Capacity,
+                "feature slots are occupied or awaiting GPU retirement",
+            )
+        })?;
         let request = self.request_mut(handle)?;
         request.image_slot = Some(slot);
-        request.vision_patches.extend(patches.iter().copied());
+        request.conditioned_steps.extend(work.iter().copied());
         Ok(())
+    }
+
+    /// Queues vision work only; audio segments reach `set_conditioned_work` directly.
+    #[cfg(test)]
+    pub fn set_vision_images(&mut self, handle: RequestHandle, patches: &[usize]) -> Result<()> {
+        let work: Vec<_> = patches
+            .iter()
+            .map(|patches| ConditionedWork::Vision { patches: *patches })
+            .collect();
+        self.set_conditioned_work(handle, &work)
     }
 
     /// Plans one operation without submitting GPU work or reserving new pages.
@@ -2675,6 +2796,7 @@ impl RequestScheduler {
                     | GraphKind::Restore
                     | GraphKind::Snapshot
                     | GraphKind::Vision
+                    | GraphKind::Audio
             ) {
                 let record = &records[lane.request.slot as usize];
                 if record.status == 3 {
@@ -2691,8 +2813,8 @@ impl RequestScheduler {
                         self.stats.checkpoint_endpoint_captures += 1;
                     }
                 } else {
-                    if kind == GraphKind::Vision {
-                        request.vision_patches.pop_front();
+                    if matches!(kind, GraphKind::Vision | GraphKind::Audio) {
+                        request.conditioned_steps.pop_front();
                     }
                     if kind == GraphKind::Restore && request.window_restore {
                         request.window_restore = false;
@@ -2795,7 +2917,7 @@ impl RequestScheduler {
                 let endpoint = request.consumed_tokens;
                 if !finished
                     && request.conditioned_windows.len() > 1
-                    && request.vision_patches.is_empty()
+                    && request.conditioned_steps.is_empty()
                     && request.conditioned_windows.front().is_some_and(|window| endpoint as usize == window.prefill_end)
                 {
                     captures.push((

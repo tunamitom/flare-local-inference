@@ -511,9 +511,9 @@ impl Encoder {
                         return Err(format!("model emitted tool {name:?}, but tool_choice selects {selected:?}").into());
                     }
                 }
-                if self.tool_choice != ToolChoice::Auto && self.tool(name).is_none() {
-                    return Err(format!("model emitted undeclared tool {name}").into());
-                }
+                // A call to a tool the request did not declare passes through verbatim, as it does
+                // under auto: the client owns name routing and returns its own error result, which
+                // lets the model correct the call in the same turn.
                 if self.tool(name).is_some_and(|t| t.strict) {
                     self.pending_strict_calls[index] =
                         Some((*call_idx, name.clone(), id.clone(), String::new()));

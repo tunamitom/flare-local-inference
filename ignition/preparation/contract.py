@@ -76,8 +76,10 @@ def graph_contracts(signatures, inputs, *, continuation, pending, cursor=None, r
         if kind == "speculative" and "speculative_prefix_limits" in signature.inputs:
             selected["speculative_prefix_limits"] = binding("speculative_prefix_limits", p.SPECULATIVE_PREFIX_LIMIT)
         values = [selected[field] for field in signature.inputs if field in selected]
-        states = [] if kind == "vision" else [dict(view=continuation, access=p.READ_WRITE)]
-        if pending is not None and kind not in ("snapshot", "vision"):
+        # A feature producer publishes into the shared arena and owns no continuation or pending token.
+        producer = kind in ("vision", "audio")
+        states = [] if producer else [dict(view=continuation, access=p.READ_WRITE)]
+        if pending is not None and not producer and kind != "snapshot":
             states.append(dict(view=pending, access=p.WRITE if kind in ("init", "restore") else p.READ_WRITE))
         result.append(dict(graph=name, kind=p.GraphOperation.Value(kind.upper()), inputs=values, state=states,
             tuned_bindings=[],
@@ -85,19 +87,27 @@ def graph_contracts(signatures, inputs, *, continuation, pending, cursor=None, r
             draft_cursor=cursor if signature.speculation_enabled and kind in ("speculative", "mixed") else None,
             embedding_tables=list(embedding_tables) if kind in (
                 "prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed") else [],
-            pending_token=pending if kind not in ("init", "restore", "snapshot", "vision") else None))
+            pending_token=pending if not producer and kind not in ("init", "restore", "snapshot") else None))
     return result
 
 
 def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, wrapping_newlines=0,
              tag_separator="", terminal_markers=(), image_preparation=None, image_layout=None,
-             position_dimensions=0, rejected_tokens=(), image_tokens=None):
+             position_dimensions=0, rejected_tokens=(), image_tokens=None, audio_preparation=None,
+             audio_tokens=None, video_tokens=None):
     return dict(tools=dict(kind=tools, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator),
         reasoning=dict(kind=p.THINK_TAGS, open="<think>", close="</think>",
                        wrapping_newlines=wrapping_newlines, terminal_markers=list(terminal_markers)),
         image_preparation=image_preparation, image_layout=image_layout, position_dimensions=position_dimensions,
         rejected_tokens=list(rejected_tokens), assistant_marker=assistant_marker,
-        message_end_markers=list(message_end_markers), prefix_boundary=prefix_boundary, image_tokens=image_tokens)
+        message_end_markers=list(message_end_markers), prefix_boundary=prefix_boundary, image_tokens=image_tokens,
+        # Audio preparation is optional; recipes that prepare none emit no audio keys at all, which
+        # the contract's defaulted audio fields accept.
+        **({"audio_preparation": audio_preparation, "audio_tokens": audio_tokens}
+           if audio_preparation is not None else {}),
+        # Video needs no graph of its own (its frames are vision patches), but a package that
+        # serves video still declares the token layout the prompt builder splices with.
+        **({"video_tokens": video_tokens} if video_tokens is not None else {}))
 
 
 def prefix_boundary(roles, *, append_role=None, minimum_messages=1, required_start="", required_end="", required_marker=""):
@@ -107,11 +117,12 @@ def prefix_boundary(roles, *, append_role=None, minimum_messages=1, required_sta
 
 
 def model_contract(*, vocabulary, input_vocabulary=None, vision=None, page_tokens, page_tables, graphs, frontend,
-                   regions, codec_layout=None):
+                   regions, codec_layout=None, audio=None):
     return dict(version=3, vocabulary=vocabulary, input_vocabulary=input_vocabulary or vocabulary,
         vision={"feature_slots": 0, **(vision or dict(features_per_request=0, max_images=0, patches_per_feature=0, patch_capacities=[]))},
         cache=dict(page_tokens=page_tokens, page_tables=page_tables, regions=regions,
-                   **({"codec_layout": codec_layout} if codec_layout else {})), graphs=graphs, frontend=frontend)
+                   **({"codec_layout": codec_layout} if codec_layout else {})), graphs=graphs, frontend=frontend,
+        **({"audio": audio} if audio is not None else {}))
 
 
 def codec_layout(pool, regions, buffers, *, field_encoding=None):
@@ -139,6 +150,20 @@ def vision_inputs(fields):
     return {name: binding(name, p.REQUEST_SLOT if name == "vision_slot" else
                          p.REQUEST_GENERATION if name == "vision_generation" else
                          p.IMAGE_FEATURE_SLOT if name == "vision_feature_slot" else p.IMAGE_TENSOR,
+                         p.SCALAR, tensor=name) for name in fields}
+
+
+def audio_inputs(fields):
+    """Audio graph inputs: the request slot and generation, the arena slot, and the preparation's tensors.
+
+    `audio_slot` and `audio_generation` identify the request the segment belongs to, and
+    `vision_feature_slot` the arena slot its features publish into, exactly as the vision graphs
+    bind them; the publication kernel validates against and completes the request through them.
+    Every other field is a named output of the frontend's audio preparation.
+    """
+    return {name: binding(name, p.REQUEST_SLOT if name == "audio_slot" else
+                         p.REQUEST_GENERATION if name == "audio_generation" else
+                         p.IMAGE_FEATURE_SLOT if name == "vision_feature_slot" else p.AUDIO_TENSOR,
                          p.SCALAR, tensor=name) for name in fields}
 
 

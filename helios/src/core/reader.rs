@@ -367,8 +367,12 @@ fn verify_payload(
 }
 
 fn read_metadata(source: &Slice) -> Result<Vec<u8>> {
-    if source.is_empty() || source.len() > schema::MAX_BODY as u64 {
-        return Err(invalid("invalid core metadata tensor length"));
+    if source.is_empty() || source.len() > schema::MAX_ENVELOPE as u64 {
+        return Err(invalid(format!(
+            "invalid core metadata tensor length: {} bytes (limit {})",
+            source.len(),
+            schema::MAX_ENVELOPE
+        )));
     }
     let mut bytes = vec![0; source.len() as usize];
     source.read_at(0, &mut bytes)?;

@@ -27,6 +27,7 @@ mod qwen;
 mod radio;
 mod resize;
 mod step;
+pub mod video;
 
 use std::fmt::Write as _;
 use std::io::Cursor;
@@ -234,6 +235,8 @@ pub struct ImagePreparationCounts {
     pub decoded_source_bytes: u64,
 }
 
+/// Image preprocessing plus the optional video and audio profiles prepared beside it. Video
+/// frame pairs reuse the image patch layout and vision graphs; audio has its own graphs.
 #[derive(Clone)]
 pub struct ImageProcessor {
     limits: ImageLimits,
@@ -241,6 +244,8 @@ pub struct ImageProcessor {
     identity_domain: [u8; 32],
     counts: std::sync::Arc<PreparationCounters>,
     decoded_budget: std::sync::Arc<conditioned::DecodedBudget>,
+    video: Option<std::sync::Arc<video::VideoProfile>>,
+    audio: Option<std::sync::Arc<super::audio::AudioProfile>>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -340,6 +345,19 @@ enum Profile {
     PaddedGrid,
 }
 
+impl Profile {
+    /// The patch and merge sizes of the profile's vision layout, when it packs `patch x patch`
+    /// RGB patches and merges them in `merge x merge` groups. Video frame pairs reuse that
+    /// packing, so only such a layout can host one.
+    fn patch_layout(&self) -> Option<(usize, usize)> {
+        match self {
+            Profile::MiMo(processor) => Some((processor.patch_size, MERGE)),
+            Profile::PatchMerge(processor) => Some((processor.patches.patch_size, MERGE)),
+            _ => None,
+        }
+    }
+}
+
 impl ImageProcessor {
     pub fn load(settings: ImageSettings, limits: ImageLimits) -> Result<Self> {
         if [
@@ -377,7 +395,34 @@ impl ImageProcessor {
                 Profile::Qwen(qwen::QwenProcessor::load(&settings, limits)?)
             }
         };
-        Ok(Self { limits, profile, identity_domain, counts: Default::default(), decoded_budget })
+        Ok(Self { limits, profile, identity_domain, counts: Default::default(), decoded_budget, video: None, audio: None })
+    }
+
+    /// Prepares video frame pairs through this processor's vision limits. A video reuses the
+    /// image layout's packing, so the profile must declare the same patch and merge geometry the
+    /// pair packing assumes: one vision feature per `patch_size x patch_size` block, merged in
+    /// `merge_size x merge_size` groups, which is also the factor every frame is aligned to.
+    pub fn with_video(mut self, settings: &video::VideoSettings) -> Result<Self> {
+        if self.profile.patch_layout() != Some((PATCH, MERGE)) {
+            return Err("video preprocessing requires a vision layout that packs 16x16 patches merged in 2x2 groups".into());
+        }
+        self.video = Some(std::sync::Arc::new(video::VideoProfile::load(settings, self.limits)?));
+        Ok(self)
+    }
+
+    /// Prepares audio clips whose features share the vision feature arena.
+    pub fn with_audio(mut self, settings: &super::audio::AudioSettings) -> Result<Self> {
+        self.audio = Some(std::sync::Arc::new(super::audio::AudioProfile::load(settings, self.limits.max_encoded_bytes)?));
+        Ok(self)
+    }
+
+    pub fn video(&self) -> Option<&video::VideoProfile> {
+        self.video.as_deref()
+    }
+
+    /// The prepared audio profile, shared with the prompt inputs its clips were described by.
+    pub fn audio(&self) -> Option<&std::sync::Arc<super::audio::AudioProfile>> {
+        self.audio.as_ref()
     }
 
     /// Identity of the decoded representation consumed by this preparation profile.
@@ -997,20 +1042,46 @@ mod tests {
     }
 
     #[test]
-    fn admission_checks_processed_capacity_without_changing_resize() {
-        let processor = processor(ImageLimits::default());
-        assert_eq!(processor.geometry(2033, 2033).unwrap().patches, 16_384);
+    fn oversized_images_are_downscaled_to_the_prepared_patch_capacity() {
+        // The packaged area is 16,777,216 pixels; the default limits hold 16,384 patches
+        // (4,194,304 pixels), so the capacity binds. Expected grids are the checkpoint
+        // processor's `smart_resize` with that area: `factor=32, max_pixels=4194304`.
+        let bounded = processor(ImageLimits::default());
+        for (width, height, resized_width, resized_height, patches) in [
+            (2033, 2033, 2048, 2048, 16_384),
+            (2080, 2080, 2048, 2048, 16_384),
+            (3000, 2000, 2496, 1664, 16_224),
+            (4000, 3000, 2336, 1760, 16_060),
+            (8000, 8000, 2048, 2048, 16_384),
+            (6000, 30, 6016, 32, 752),
+            (1600, 1200, 1600, 1216, 7_600),
+        ] {
+            let geometry = bounded.geometry(width, height).unwrap();
+            assert_eq!(
+                (geometry.width, geometry.height, geometry.patches, geometry.tokens),
+                (resized_width, resized_height, patches, patches / 4),
+                "{width}x{height}"
+            );
+            assert_eq!(
+                geometry.grid_thw,
+                [1, (resized_height / 16) as i64, (resized_width / 16) as i64]
+            );
+        }
+        assert!(bounded.geometry(200, 1).is_ok());
         assert!(matches!(
-            processor.geometry(2080, 2080).unwrap_err(),
+            bounded.geometry(201, 1).unwrap_err(),
             Error::Frontend(FrontendError::Input(_))
         ));
-        assert!(processor.geometry(200, 1).is_ok());
-        assert!(matches!(
-            processor.geometry(201, 1).unwrap_err(),
-            Error::Frontend(FrontendError::Input(_))
-        ));
-        assert!(processor.geometry(usize::MAX, 2).is_err());
-        assert!(processor.geometry(0, 256).is_err());
+        assert!(bounded.geometry(usize::MAX, 2).is_err());
+        assert!(bounded.geometry(0, 256).is_err());
+
+        // A capacity above the packaged area leaves the packaged resize in effect.
+        let roomy = processor(ImageLimits {
+            max_patches_per_image: 65_536,
+            ..ImageLimits::default()
+        });
+        let geometry = roomy.geometry(8000, 8000).unwrap();
+        assert_eq!((geometry.width, geometry.height, geometry.patches), (4096, 4096, 65_536));
     }
 
     #[test]

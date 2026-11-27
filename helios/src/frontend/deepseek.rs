@@ -516,6 +516,8 @@ pub(super) fn render(
         image_sources,
         image_checkpoint_hints: Vec::new(),
         ordinary: Vec::new(),
+        audio_sources: Vec::new(),
+        video_sources: Vec::new(),
         message_boundaries,
     })
 }

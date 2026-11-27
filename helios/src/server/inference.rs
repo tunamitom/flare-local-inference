@@ -39,6 +39,16 @@ pub struct Message {
 pub enum Part {
     Text(String),
     Image(String),
+    /// One clip from OpenAI's `input_audio` part: its container format and base64 payload.
+    Audio {
+        format: String,
+        data: String,
+    },
+    /// One clip from a `video_url` part with its sampling controls.
+    Video {
+        url: String,
+        options: crate::frontend::images::video::VideoOptions,
+    },
     Reasoning(String),
     ToolCall {
         id: Option<String>,
@@ -218,7 +228,24 @@ fn content(parts: &[Part]) -> Result<Value> {
         match part {
             Part::Text(text) => values.push(json!({"type":"text","text":text})),
             Part::Image(url) => values.push(json!({"type":"image_url","image_url":{"url":url}})),
-            _ => return Err("tool result content must contain text or images".into()),
+            Part::Audio { format, data } => values.push(json!({
+                "type":"input_audio","input_audio":{"data":data,"format":format}
+            })),
+            Part::Video { url, options } => {
+                // The sampling controls sit beside the URL, where requests carry them.
+                let mut video = json!({"url":url});
+                if let Some(frames) = options.num_frames {
+                    video["num_frames"] = json!(frames);
+                }
+                if let Some(fps) = options.fps {
+                    video["fps"] = json!(fps);
+                }
+                if let Some(pixels) = options.max_pixels {
+                    video["max_pixels"] = json!(pixels);
+                }
+                values.push(json!({"type":"video_url","video_url":video}));
+            }
+            _ => return Err("tool result content must contain text, images, audio, or video".into()),
         }
     }
     if values.is_empty() {
@@ -309,7 +336,7 @@ pub fn template_messages(
         };
         for (part_index, part) in message.parts.iter().enumerate() {
             match part {
-                Part::Text(_) | Part::Image(_) => {
+                Part::Text(_) | Part::Image(_) | Part::Audio { .. } | Part::Video { .. } => {
                     if current.get("tool_calls").is_some() {
                         flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
                     }
@@ -457,6 +484,33 @@ pub(super) fn append_system_instruction(
         messages.insert(0, json!({"role":"system","content":instruction}));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tool_result_content_tests {
+    use super::*;
+
+    #[test]
+    fn video_parts_render_their_sampling_controls_where_requests_carry_them() {
+        let options = crate::frontend::images::video::VideoOptions {
+            num_frames: Some(8),
+            fps: Some(2.0),
+            max_pixels: Some(65_536),
+        };
+        let rendered = content(&[Part::Video {
+            url: "data:video/mp4;base64,AAAAIGZ0eXA=".into(),
+            options: options.clone(),
+        }])
+        .unwrap();
+        let part = &rendered.as_array().unwrap()[0];
+        assert_eq!(part["video_url"]["url"], "data:video/mp4;base64,AAAAIGZ0eXA=");
+        assert_eq!(
+            crate::frontend::images::video::VideoSource::from_part(part)
+                .unwrap()
+                .options,
+            options
+        );
+    }
 }
 
 #[cfg(test)]

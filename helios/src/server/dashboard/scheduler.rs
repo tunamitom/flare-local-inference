@@ -166,6 +166,7 @@ impl SchedulerView {
                             | GraphKind::Decode
                             | GraphKind::Speculative
                             | GraphKind::Vision
+                            | GraphKind::Audio
                     )
                 };
                 if model_work(graph.kind) || !bins[column].is_some_and(model_work) {
@@ -468,6 +469,7 @@ fn shape(graph: &GraphLabel) -> String {
         GraphKind::Resume => "resume",
         GraphKind::Snapshot => "snapshot",
         GraphKind::Vision => "vision",
+        GraphKind::Audio => "audio",
     };
     if graph.kind == GraphKind::Mixed {
         format!(
@@ -498,6 +500,7 @@ fn kind_style(kind: GraphKind) -> (&'static str, Color) {
         GraphKind::Resume => ("U", GOLD),
         GraphKind::Snapshot => ("C", MUTED),
         GraphKind::Vision => ("V", GOLD),
+        GraphKind::Audio => ("A", GOLD),
     }
 }
 
@@ -507,6 +510,7 @@ fn phase(phase: RequestPhase) -> &'static str {
         RequestPhase::Inbound => "inbound",
         RequestPhase::Restore => "restore",
         RequestPhase::Vision => "vision",
+        RequestPhase::Audio => "audio",
         RequestPhase::Prefill => "prefill",
         RequestPhase::Resume => "resume",
         RequestPhase::Decode => "decode",
