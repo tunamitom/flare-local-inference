@@ -170,6 +170,197 @@ def prompt_plan(n, widths, *, pad=True, room=None, forward_cost_rows=128):
     return [(w, w) for w in chunk_widths(n, widths)]
 
 
+# --- three-tier prefix cache (serving integration) ----------------------------
+# ignition/recipes/hy4/prefix_cache.py owns hashing, the rank-0 index, the
+# pinned-RAM and NVMe pools, and the GPU pack/unpack. This file owns only the
+# request lifecycle: look a prefix up, broadcast the compact plan over the
+# existing Gloo channel, restore before prefill, and save committed blocks
+# right after prefill. Every entry point below is reached only when
+# HY4_PREFIX_CACHE=on built ctx.prefix_cache after graph capture; with it off
+# no collective, host copy, or allocation is added and the cold path is
+# unchanged.
+
+_PC_EMPTY_SAVE = {"blocks": 0, "block_start": 0, "ram_slots": [],
+                  "disk_spill": [], "spill_disk_slots": [], "block_keys": [],
+                  "evict_ops": []}
+
+
+def _pc_active(ctx):
+    """Whether all ranks hold an enabled Hy4PrefixCache (a CPU-only flag)."""
+    cache = getattr(ctx, "prefix_cache", None)
+    return (bool(getattr(ctx, "prefix_cache_on", False)) and cache is not None
+            and bool(getattr(cache, "enabled", False)))
+
+
+def _pc_usage_details(ctx, item):
+    """OpenAI prompt_tokens_details.cached_tokens, only with the cache on."""
+    if getattr(ctx, "prefix_cache_on", False):
+        return {"prompt_tokens_details": {
+            "cached_tokens": int(item.get("cached_tokens", 0) or 0)}}
+    return {}
+
+
+def _pc_image_spans(ids, grids, im_start, im_tok):
+    """``[(start, end, grid_thw), ...]`` for each image's placeholder token run.
+
+    ``expand_image_tokens`` emits ``[image_start, image_token * count,
+    image_end]`` per image, so scanning the contiguous ``image_token`` run
+    after each start marker pairs every grid with its exact token span. The
+    span bounds only the image tokens: the surrounding markers are text tokens
+    whose KV does not come from the vision tower.
+    """
+    spans = []
+    at = 0
+    n = len(ids)
+    for grid in grids:
+        start = None
+        while at < n:
+            if int(ids[at]) == im_start:
+                at += 1
+                start = at
+                break
+            at += 1
+        if start is None:
+            break
+        end = start
+        while end < n and int(ids[end]) == im_tok:
+            end += 1
+        spans.append((start, end, tuple(int(x) for x in grid)))
+        at = end + 1       # skip the image_end marker
+    return spans
+
+
+def _pc_bcast_vision_u8(ctx, grids, flat_u8, keep):
+    """Broadcast only the ``keep`` images' packed u8 bytes from rank 0.
+
+    Every rank derives ``keep`` from the broadcast RestorePlan and the token
+    ids, so all ranks allocate the same byte count. Cached images never cross
+    the Gloo link and never reach ``encode_u8_images``.
+    """
+    import torch
+
+    patch = int(ctx.decoder.weights.vision.embeddings.patch_size)
+    sizes = [3 * int(t) * int(h) * patch * int(w) * patch for t, h, w in grids]
+    offsets, at = [], 0
+    for size in sizes:
+        offsets.append(at)
+        at += size
+    total = sum(sizes)
+    if not keep:
+        # Every image is cached: no bytes cross the link and no collective
+        # runs (a zero-element Gloo broadcast is needless). All ranks derive
+        # the same empty `keep` from the same RestorePlan.
+        return torch.empty((0,), dtype=torch.uint8)
+    nbytes = sum(sizes[i] for i in keep)
+    if ctx.rank == 0:
+        if flat_u8 is None:
+            raise RuntimeError("multimodal request missing broadcast vision_u8 payload")
+        buf = flat_u8.contiguous()
+        if int(buf.numel()) != total:
+            raise ValueError(f"vision_u8 length {int(buf.numel())} != expected {total}")
+        parts = [buf[offsets[i]:offsets[i] + sizes[i]] for i in keep]
+        buf = (torch.cat(parts).contiguous() if parts
+               else torch.empty((0,), dtype=torch.uint8))
+    else:
+        buf = torch.empty((nbytes,), dtype=torch.uint8)
+    ctx.dist.broadcast(buf, src=0)
+    return buf
+
+
+def _pc_drain_evicts(cache, plan):
+    """Release eviction decisions carried by a plan with no new blocks.
+
+    ``save_rank`` returns before draining ``evict_ops`` when ``blocks == 0``,
+    but rank 0 has already marked those victims ``spilling`` and pinned their
+    RAM slots. Enqueue them here so the writer callbacks clear both.
+    """
+    if int(plan.get("blocks", 0)) <= 0 and plan.get("evict_ops"):
+        drain = getattr(cache, "_enqueue_evicts", None)
+        if drain is not None:
+            drain(plan)
+
+
+def _pc_save_committed(ctx, decoder, row, block_keys, skip_blocks, state=None):
+    """Plan a save on rank 0 and execute it on every rank, unconditionally.
+
+    A SavePlan from ``plan_save_rank0`` pins RAM slots and marks entries
+    ``spilling=True``; only ``save_rank`` and the write-behind callbacks it
+    enqueues release them. This is the sole place the serve layer calls
+    ``plan_save_rank0``, and it always follows it with ``save_rank`` on all 8
+    ranks in a ``finally`` — including empty plans, NLL probes, single-token
+    prompts, errors and cancelled generators. The Gloo broadcast carries only
+    ints, lists and hex strings.
+    """
+    cache = ctx.prefix_cache
+    empty = dict(_PC_EMPTY_SAVE)
+    empty["block_start"] = int(skip_blocks)
+    produced = dict(empty)
+    if ctx.rank == 0:
+        try:
+            produced = cache.plan_save_rank0(block_keys, skip_blocks)
+        except Exception as exc:      # a broken index must not strand the pins
+            trace(0, f"prefix cache: plan_save_rank0 failed: {exc}")
+    box = [produced]
+    delivered = True
+    try:
+        ctx.dist.broadcast_object_list(box, src=0)
+    except Exception as exc:
+        delivered = False
+        trace(ctx.rank, f"prefix cache: save plan broadcast failed: {exc}")
+    # Even on a broken group rank 0 must finalize the plan it just produced;
+    # followers execute the identical empty plan. No SavePlan is left without
+    # a matching save_rank on every rank.
+    plan = (box[0] if delivered and isinstance(box[0], dict)
+            else (produced if ctx.rank == 0 else empty))
+    if state is not None:
+        state["pending"] = plan
+        state["row"] = int(row)
+    try:
+        cache.save_rank(decoder, row, plan)
+    finally:
+        _pc_drain_evicts(cache, plan)
+        if state is not None:
+            state["pending"] = None
+            state["saved"] = True
+    return plan
+
+
+def _pc_finalize_save(ctx, state):
+    """Complete the plan/save pairing on every exit, without a collective.
+
+    ``_pc_save_committed`` sets ``state['saved']`` once ``save_rank`` has run.
+    A generator that exits before prefill commits (error, cancelled long
+    admission, GeneratorExit) never produced a SavePlan, but still executes an
+    empty plan/save pair locally on all 8 ranks. No collective runs here:
+    generators can be finalized at different times on different ranks.
+    """
+    cache = getattr(ctx, "prefix_cache", None)
+    if cache is None or not state.get("pc_on", False):
+        return
+    decoder = ctx.decoder
+    row = int(state.get("row", 0))
+    plan = state.get("pending")
+    if plan is not None:
+        state["pending"] = None
+        try:
+            cache.save_rank(decoder, row, plan)
+        finally:
+            _pc_drain_evicts(cache, plan)
+        return
+    if state.get("saved", False) or not getattr(cache, "enabled", False):
+        return
+    empty = dict(_PC_EMPTY_SAVE)
+    if ctx.rank == 0:
+        try:
+            empty = cache.plan_save_rank0([], 0)
+        except Exception as exc:
+            trace(0, f"prefix cache: finalize plan failed: {exc}")
+    try:
+        cache.save_rank(decoder, row, empty)
+    finally:
+        _pc_drain_evicts(cache, empty)
+
+
 class Sampler:
     def __init__(self, tokenizer, eos_id, seed, device=None):
         import torch
@@ -1037,6 +1228,25 @@ def run_generate(ctx, cmd, **kwargs):
 
 def run_generate_steps(ctx, cmd, *, row=0, admit_only=False, preempt=None, spec_absorb=False,
                        chunked=False):
+    """Drive one generation and finalize the prefix-cache save on every exit.
+
+    The wrapper issues no collective: a generator may be finalized at different
+    times on different ranks (cancellation, shutdown), so the drain is local.
+    The plan/save pairing itself is unconditional in ``_pc_save_committed``.
+    """
+    state = {"pending": None, "saved": False, "row": int(row),
+             "pc_on": _pc_active(ctx)}
+    try:
+        result = yield from _run_generate_steps_body(
+            ctx, cmd, state, row=row, admit_only=admit_only, preempt=preempt,
+            spec_absorb=spec_absorb, chunked=chunked)
+        return result
+    finally:
+        _pc_finalize_save(ctx, state)
+
+
+def _run_generate_steps_body(ctx, cmd, pc_state, *, row=0, admit_only=False, preempt=None,
+                             spec_absorb=False, chunked=False):
     """One generation on cache row `row`; every rank runs the full loop in lockstep.
     A generator: with `chunked` (c8 L17) it pauses after every prefill chunk but the
     last (the batched loop decodes its other rows meanwhile); its return value is
@@ -1073,6 +1283,62 @@ def run_generate_steps(ctx, cmd, *, row=0, admit_only=False, preempt=None, spec_
     decoder.release([row])
     n = len(ids)
     vgrids = cmd.get("vision_grids") or []
+
+    # ---- prefix-cache admission (HY4_PREFIX_CACHE=on) -----------------------
+    # Rank 0 alone walks the index; the compact RestorePlan rides the existing
+    # Gloo object broadcast so all 8 ranks restore the same slots in lockstep.
+    # Restore runs after release() and before any prefill forward, never inside
+    # forward_overlapped. NLL probes and single-token prompts get an empty plan.
+    hit = 0
+    pc_on = _pc_active(ctx)
+    pc_item = cmd.get("prefix_cache_item")
+    pc_keys = []
+    pc_spans = []
+    pc_cache = None
+    pc_block_tokens = 0
+    if pc_on:
+        from ignition.recipes.hy4.prefix_cache import clamp_hit_tokens
+
+        pc_cache = ctx.prefix_cache
+        pc_block_tokens = int(pc_cache.block_tokens)
+        pc_active = not params.get("nll") and n > 1
+        if vgrids:
+            _cfg = decoder.config.text
+            pc_spans = _pc_image_spans(ids, vgrids,
+                                       int(_cfg["image_start_token_id"]),
+                                       int(_cfg["image_token_id"]))
+        t_pc = time.monotonic()
+        if ctx.rank == 0:
+            pc_keys = (pc_cache.compute_block_keys(
+                ids, image_spans=pc_spans,
+                image_hashes=((pc_item.get("vision_hashes") or [])
+                              if pc_item is not None else []))
+                if pc_active else [])
+            # lookup_rank0 treats max_hit_tokens as an exclusive token count and
+            # clamps to (max_hit_tokens - 1); +1 keeps the full image-safe hit.
+            max_hit = (clamp_hit_tokens(n, n, pc_spans, pc_block_tokens) + 1
+                       if pc_active else 0)
+            box = [pc_cache.lookup_rank0(pc_keys, max_hit)]
+        else:
+            box = [None]
+        dist.broadcast_object_list(box, src=0)
+        restore_plan = box[0] or {}
+        planned_hit = int(restore_plan.get("hit_tokens", 0)) if pc_active else 0
+        if planned_hit > 0:
+            hit = int(pc_cache.restore_rank(
+                decoder, row, restore_plan, total_tokens=n,
+                short_capacity=int(getattr(decoder.cache, "short_capacity", 0) or 0)))
+        gpu_blocks = ((hit // pc_block_tokens)
+                      if restore_plan.get("tier1_src_row") is not None else 0)
+        ram_blocks = sum(1 for v in (restore_plan.get("ram_slots") or ()) if v is not None)
+        disk_blocks = sum(1 for v in (restore_plan.get("disk_slots") or ()) if v is not None)
+        if ctx.rank == 0:
+            trace(0, f"prefix cache: hit {hit}/{n} tok "
+                     f"(gpu={gpu_blocks}, ram={ram_blocks}, disk={disk_blocks}) "
+                     f"in {(time.monotonic() - t_pc) * 1000.0:.1f} ms.")
+    if pc_on and pc_item is not None:
+        pc_item["cached_tokens"] = int(hit)
+
     mrope_pos = None
     vis_embeds = None
     img_positions = ()
@@ -1084,28 +1350,41 @@ def run_generate_steps(ctx, cmd, *, row=0, admit_only=False, preempt=None, spec_
             raise ValueError("multimodal prompt must contain expanded image tokens")
         from ignition.recipes.hy4.vision import compute_mrope_positions, unpack_u8_images
 
+        # Invariant 3: the full 3-D M-RoPE table is computed on CPU over EVERY
+        # id and EVERY grid (cached images included); only the vision tower's
+        # work is skipped for images whose tokens are already restored.
         mrope_cpu, rope_delta = compute_mrope_positions(ids, vgrids, decoder.config)
         mrope_pos = mrope_cpu.to(dev)
         decoder.set_rope_delta(row, rope_delta)
         t_vis = time.monotonic()
         flat_u8 = cmd.pop("vision_u8", None)
+        use_grids = vgrids
+        if pc_on:
+            keep = ([i for i, (s, e, _g) in enumerate(pc_spans) if e > hit]
+                    if len(pc_spans) == len(vgrids) else list(range(len(vgrids))))
+            flat_u8 = _pc_bcast_vision_u8(ctx, vgrids, flat_u8, keep)
+            use_grids = [vgrids[i] for i in keep]
         if flat_u8 is None:
             raise RuntimeError("multimodal request missing broadcast vision_u8 payload")
-        u8_list = unpack_u8_images(
-            flat_u8, vgrids, patch_size=int(decoder.weights.vision.embeddings.patch_size)
-        )
-        vis_embeds = decoder.weights.vision.encode_u8_images(
-            u8_list, vgrids, collectives=decoder.collectives
-        )
-        del u8_list, flat_u8
+        vis_embeds = None
+        if use_grids:
+            u8_list = unpack_u8_images(
+                flat_u8, use_grids, patch_size=int(decoder.weights.vision.embeddings.patch_size)
+            )
+            vis_embeds = decoder.weights.vision.encode_u8_images(
+                u8_list, use_grids, collectives=decoder.collectives
+            )
+            del u8_list
+        del flat_u8
         im_tok = int(decoder.config.text["image_token_id"])
-        img_positions = tuple(i for i, tok in enumerate(ids) if tok == im_tok)
-        if len(img_positions) != int(vis_embeds.shape[0]):
+        img_positions = tuple(i for i, tok in enumerate(ids) if tok == im_tok and i >= hit)
+        n_vis = int(vis_embeds.shape[0]) if vis_embeds is not None else 0
+        if len(img_positions) != n_vis:
             raise ValueError(
-                f"image token count {len(img_positions)} != encoded embeddings {int(vis_embeds.shape[0])}"
+                f"image token count {len(img_positions)} != encoded embeddings {n_vis}"
             )
         if ctx.rank == 0:
-            trace(0, f"vision encode: {len(vgrids)} image(s), {int(vis_embeds.shape[0])} tokens "
+            trace(0, f"vision encode: {len(use_grids)} image(s), {n_vis} tokens "
                      f"in {time.monotonic() - t_vis:.3f} s (rope_delta={rope_delta})")
     # consult18 P4: greedy requests decode by MTP speculation (spec.py); the
     # prefill then also absorbs every prompt row into the draft KV.
@@ -1130,11 +1409,13 @@ def run_generate_steps(ctx, cmd, *, row=0, admit_only=False, preempt=None, spec_
         t = torch.tensor([[ids[0]]], dtype=torch.int64, device=dev)
         logits = decoder.decode_step(t, request_rows=[row], call_shape=decode_shape)
         decoder.complete([row], t)
+        if pc_on:
+            _pc_save_committed(ctx, decoder, row, [], 0, pc_state)
     else:
-        pos = 0
+        pos = hit
         logits = None
         nll_sum, nll_count = 0.0, 0
-        plan = prompt_plan(n, ctx.widths, pad=ctx.pad,
+        plan = prompt_plan(n - hit, ctx.widths, pad=ctx.pad,
                            room=ctx.decoder.cache.cap_of(row) * ctx.decoder.cache.world - n,
                            forward_cost_rows=ctx.forward_cost_rows)
         # consult18 stage D: with --overlap, two consecutive full chunks run as
@@ -1289,6 +1570,13 @@ def run_generate_steps(ctx, cmd, *, row=0, admit_only=False, preempt=None, spec_
             last_emb = pending[3]
             absorb_pending(last_emb[-1:] if last_emb is not None else None, final=True)
         decoder.embed_sink = None
+        # Invariant 6: save only complete 1024-token blocks this prefill
+        # actually computed, strictly below the committed prompt length, right
+        # after the forwards and before sampling/decode. plan_save_rank0 is
+        # ALWAYS paired with save_rank on all 8 ranks, empty plans included.
+        if pc_on:
+            skip = hit // pc_block_tokens if pc_block_tokens else 0
+            _pc_save_committed(ctx, decoder, row, pc_keys, skip, pc_state)
         if n >= 4096:
             # the engine's prefill wall (first chunk to the last chunk's enqueue + absorb;
             # paused intervals included when chunked) — TTFT minus HTTP/template/queue
@@ -1555,7 +1843,8 @@ def serve_http(ctx):
                                               "finish_reason": None}]}
                 if continuous:
                     chunk["usage"] = {"prompt_tokens": len(ids), "completion_tokens": received[0],
-                                      "total_tokens": len(ids) + received[0]}
+                                      "total_tokens": len(ids) + received[0],
+                                      **_pc_usage_details(ctx, item)}
                 write(chunk)
 
             self.send_response(200)
@@ -1621,7 +1910,8 @@ def serve_http(ctx):
                     write({**base, "choices": [], "usage": {
                         "prompt_tokens": len(ids), "completion_tokens": len(out),
                         "total_tokens": len(ids) + len(out),
-                        "completion_tokens_details": {"reasoning_tokens": len(split.reasoning_ids)}}})
+                        "completion_tokens_details": {"reasoning_tokens": len(split.reasoning_ids)},
+                        **_pc_usage_details(ctx, item)}})
             write(b"[DONE]")
             if alive[0]:
                 try:
@@ -1701,6 +1991,8 @@ def serve_http(ctx):
                 tools = body.get("tools") or None
                 vision_grids = []
                 vision_u8 = None
+                pc_hashes = None
+                pc_spans = None
                 if "messages" in body:
                     norm_messages, vision_u8_list, vision_grids = extract_and_prepare_multimodal_messages(
                         body["messages"],
@@ -1722,6 +2014,22 @@ def serve_http(ctx):
                         from ignition.recipes.hy4.vision import expand_image_tokens, pack_u8_images
 
                         ids = expand_image_tokens(ids, vision_grids, ctx.model_config_raw)
+                        # Invariant 3: a chained block key folds each image's
+                        # preprocessed u8 bytes, so two equal-resolution images
+                        # of different content cannot collide.
+                        if getattr(ctx, "prefix_cache_on", False):
+                            import hashlib
+
+                            pc_hashes = [
+                                hashlib.blake2b(
+                                    u.detach().cpu().contiguous().numpy().tobytes(),
+                                    digest_size=16).digest()
+                                for u in vision_u8_list]
+                            cfg = ctx.model_config_raw
+                            pc_spans = _pc_image_spans(
+                                ids, vision_grids,
+                                int(cfg["image_start_token_id"]),
+                                int(cfg["image_token_id"]))
                         vision_u8 = pack_u8_images(vision_u8_list)
                         del vision_u8_list
                 elif "prompt" in body:
@@ -1769,6 +2077,9 @@ def serve_http(ctx):
             if vision_grids:
                 item["vision_grids"] = vision_grids
                 item["vision_u8"] = vision_u8
+                if pc_hashes is not None:
+                    item["vision_hashes"] = pc_hashes
+                    item["vision_spans"] = pc_spans
             if stream:
                 item["stream_q"] = queue.Queue()
             self._enqueue(item)
@@ -1788,6 +2099,7 @@ def serve_http(ctx):
                 return
             out, finish = item["result"]
             nll = item.get("nll")
+            pc_usage = _pc_usage_details(ctx, item)
             split = OutputSplitter(ctx, think_open, ctx.toolcalls_token if tools else None)
             split.feed(out)
             split.finish()
@@ -1815,6 +2127,7 @@ def serve_http(ctx):
                 "usage": {"prompt_tokens": len(ids), "completion_tokens": len(out),
                           "total_tokens": len(ids) + len(out),
                           "completion_tokens_details": {"reasoning_tokens": len(split.reasoning_ids)},
+                          **pc_usage,
                           **({} if nll is None else {"nll_sum": nll[0], "nll_tokens": nll[1],
                                                      "nll_mean": nll[0] / max(nll[1], 1)})},
             })
@@ -2373,6 +2686,7 @@ class BatchLoop:
         u8_list = long_u8 if long_u8 is not None else [None] * len(longs)
         for (row, tokens, max_new, params, vgrids), item, vu8 in zip(longs, long_items, u8_list):
             cmd = {"op": "generate", "tokens": tokens, "max_new": max_new, "params": params}
+            cmd["prefix_cache_item"] = item
             if vgrids:
                 cmd["vision_grids"] = vgrids
                 cmd["vision_u8"] = vu8
@@ -2467,6 +2781,7 @@ class BatchLoop:
     # ---- every rank ----------------------------------------------------
     def iterate(self):
         ctx, rank, live = self.ctx, self.rank, self.liveness
+        pc_on = _pc_active(ctx)
         if rank == 0:
             live.enter("planning the next round")
             plan, items = self._plan()
@@ -2490,36 +2805,38 @@ class BatchLoop:
             ctx.decoder.release(plan["release"])
             for row in plan["release"]:
                 self.bs_rows.pop(row, None)
+            if rank == 0 and pc_on:
+                # The wiped GPU row can no longer hold any Tier-1 prefix.
+                for row in plan["release"]:
+                    ctx.prefix_cache.drop_tier1(row)
         if plan.get("extents"):
             self._apply_extents(plan["extents"])
         self._drop_aborted(plan.get("abort", ()))
+
+        def vision_payload(grids, index):
+            """Rank 0's packed image bytes. With the cache on,
+            ``run_generate_steps`` broadcasts only the images not already
+            cached; otherwise the whole payload is broadcast here as before."""
+            raw = (items[index].pop("vision_u8", None)
+                   if rank == 0 and items is not None and index < len(items) else None)
+            if pc_on and grids:
+                return raw
+            return self._bcast_vision_u8(grids, raw)
+
         try:
             if plan["kind"] == "idle":
                 pass                             # rank 0 had nothing queued: stay in step
             elif plan["kind"] == "exec":
                 self._exec(plan, items)
             elif plan["kind"] == "solo":
-                solo_u8 = self._bcast_vision_u8(
-                    plan.get("vision_grids") or [],
-                    items[0].pop("vision_u8", None) if rank == 0 else None,
-                )
+                solo_u8 = vision_payload(plan.get("vision_grids") or [], 0)
                 self._solo(plan, items, vision_u8=solo_u8)
             else:
                 n_short = len(plan["admit"])
-                admit_u8 = [
-                    self._bcast_vision_u8(
-                        entry[4],
-                        items[i].pop("vision_u8", None) if rank == 0 else None,
-                    )
-                    for i, entry in enumerate(plan["admit"])
-                ]
-                long_u8 = [
-                    self._bcast_vision_u8(
-                        entry[4],
-                        items[n_short + i].pop("vision_u8", None) if rank == 0 else None,
-                    )
-                    for i, entry in enumerate(plan.get("admit_long", []))
-                ]
+                admit_u8 = [vision_payload(entry[4], i)
+                            for i, entry in enumerate(plan["admit"])]
+                long_u8 = [vision_payload(entry[4], n_short + i)
+                           for i, entry in enumerate(plan.get("admit_long", []))]
                 self._prefill_tick(plan, items, long_u8=long_u8)
                 self._batch(plan, items[:n_short] if rank == 0 else items, admit_u8=admit_u8)
         except Exception as exc:  # noqa: BLE001
@@ -2597,6 +2914,7 @@ class BatchLoop:
         self._bind(item)
         cmd = {"op": "generate", "tokens": plan["tokens"], "max_new": plan["max_new"],
                "params": plan["params"]}
+        cmd["prefix_cache_item"] = item
         if plan.get("vision_grids"):
             cmd["vision_grids"] = plan["vision_grids"]
             cmd["vision_u8"] = vision_u8
@@ -2651,6 +2969,7 @@ class BatchLoop:
             item = items[index] if rank == 0 else None
             self._bind(item)
             cmd = {"op": "generate", "tokens": tokens, "max_new": max_new, "params": params}
+            cmd["prefix_cache_item"] = item
             if vgrids:
                 cmd["vision_grids"] = vgrids
                 cmd["vision_u8"] = u8_list[index]
@@ -2788,6 +3107,7 @@ class BatchLoop:
             item = items[index] if rank == 0 else None
             self._bind(item)
             cmd = {"op": "generate", "tokens": tokens, "max_new": max_new, "params": params}
+            cmd["prefix_cache_item"] = item
             if vgrids:
                 cmd["vision_grids"] = vgrids
                 cmd["vision_u8"] = u8_list[index]
@@ -3369,6 +3689,25 @@ def main():
                     help="W29 instrumentation: time the first N forwards of every request "
                          "after the warm request; rank 0 prints PROFILE {json} and writes "
                          "/state/profile-<ts>.json (0 = the instrument is a no-op)")
+    # Three-tier prefix cache. Every flag defaults from its HY4_PREFIX_CACHE_*
+    # environment variable; the feature is off unless HY4_PREFIX_CACHE=on, and
+    # the pools are built only after graph capture so VRAM sizing is untouched.
+    ap.add_argument("--prefix-cache", choices=("on", "off"),
+                    default=("on" if os.environ.get("HY4_PREFIX_CACHE", "").lower() == "on"
+                             else "off"),
+                    help="reuse committed prompt KV across requests (HY4_PREFIX_CACHE; off by default)")
+    ap.add_argument("--prefix-cache-ram-gb", type=float,
+                    default=float(os.environ.get("HY4_PREFIX_CACHE_RAM_GB", "0")),
+                    help="total pinned host RAM for Tier 2, split over the CP ranks (GiB)")
+    ap.add_argument("--prefix-cache-disk-gb", type=float,
+                    default=float(os.environ.get("HY4_PREFIX_CACHE_DISK_GB", "0")),
+                    help="total NVMe budget for Tier 3, split over the CP ranks (GB)")
+    ap.add_argument("--prefix-cache-dir",
+                    default=os.environ.get("HY4_PREFIX_CACHE_DIR", "/prefix-cache"),
+                    help="container mount point of the Tier 3 slot store")
+    ap.add_argument("--prefix-cache-block-tokens", type=int,
+                    default=int(os.environ.get("HY4_PREFIX_CACHE_BLOCK_TOKENS", "1024")),
+                    help="global tokens per cached block (must divide the CP world)")
     args = ap.parse_args()
 
     import torch
@@ -4070,6 +4409,57 @@ def main():
             trace(rank, f"dynamic extents: pool {args.rows * ctx.decoder.cache.local_capacity} local "
                         f"slots/rank, a row up to {ctx.decoder.cache.cap_limit} "
                         f"({ctx.decoder.cache.cap_limit * world} tokens)")
+
+        # ---- three-tier prefix cache ---------------------------------------
+        # Constructed on all 8 ranks only after Phase B KV allocation, the boot
+        # warm-up, DecodeGraphs capture and batch-graph capture. Hy4PrefixCache
+        # discovers its geometry from decoder.cache and allocates pinned host
+        # RAM and NVMe pools here, never inside the Phase A/B VRAM budget.
+        ctx.prefix_cache = None
+        ctx.prefix_cache_on = False
+        if (args.prefix_cache == "on"
+                or os.environ.get("HY4_PREFIX_CACHE") == "on"):
+            import atexit
+            import signal
+
+            from ignition.recipes.hy4.prefix_cache import Hy4PrefixCache
+
+            ctx.prefix_cache = Hy4PrefixCache(
+                rank=rank, world=world,
+                block_tokens=args.prefix_cache_block_tokens,
+                ram_gb=args.prefix_cache_ram_gb,
+                disk_gb=args.prefix_cache_disk_gb,
+                cache_dir=args.prefix_cache_dir,
+                ctx=ctx, decoder=ctx.decoder, dist_group=dist)
+            # All ranks must agree: a rank with unusable geometry disables the
+            # feature everywhere rather than wedging a Gloo broadcast.
+            flags = [None] * world
+            dist.all_gather_object(flags, bool(ctx.prefix_cache.enabled))
+            ctx.prefix_cache_on = all(bool(f) for f in flags)
+
+            def _pc_shutdown():
+                try:
+                    ctx.prefix_cache.flush_and_close()
+                except Exception as exc:
+                    trace(rank, f"prefix cache shutdown: {exc}")
+
+            atexit.register(_pc_shutdown)
+            try:
+                def _pc_sigterm(signum, frame):
+                    _pc_shutdown()
+                    signal.signal(signum, signal.SIG_DFL)
+                    os.kill(os.getpid(), signum)
+
+                signal.signal(signal.SIGTERM, _pc_sigterm)
+            except (ValueError, OSError, AttributeError):
+                pass
+            if rank == 0:
+                trace(0, f"prefix cache: enabled={ctx.prefix_cache_on} "
+                         f"ram_gb={args.prefix_cache_ram_gb} "
+                         f"disk_gb={args.prefix_cache_disk_gb} "
+                         f"dir={args.prefix_cache_dir} "
+                         f"block_tokens={args.prefix_cache_block_tokens} "
+                         f"stats={ctx.prefix_cache.stats()}")
 
         # ---- serving loop --------------------------------------------------
         if rank == 0:
